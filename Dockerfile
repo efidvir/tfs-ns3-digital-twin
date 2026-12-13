@@ -42,10 +42,11 @@ COPY data/ data/
 RUN useradd --uid 10001 --create-home twin && chown -R twin /app
 USER twin
 
+# No offline fallback unless asked: TWIN_DESCRIPTORS=/app/data/6g_transport_tfs_descriptors.json lets the
+# bundled demo network stand in when TeraFlowSDN does not answer (labelled topology_source "descriptors").
 ENV TWIN_PORT=9100 \
     TERAFLOW_URL=http://teraflowsdn-nbi:80 \
     TWIN_TOPOLOGY_SOURCE=rfc8345 \
-    TWIN_DESCRIPTORS=/app/data/6g_transport_tfs_descriptors.json \
     NS3_TWIN_MODE=replay
 
 LABEL org.opencontainers.image.title="Transport digital twin" \

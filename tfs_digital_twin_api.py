@@ -34,8 +34,19 @@ from tfs_api_client import TfsApiClient
 from rfc8345_import import to_twin_topology
 
 # Where the twin reads the topology: "tfs-api" (TFS's own API, default) or
-# "rfc8345" (the IETF ietf-network interface, as other ETSI components read it).
+# "rfc8345" (the IETF ietf-network interface, as other ETSI components read it;
+# falls back to the TFS API).
 TOPOLOGY_SOURCE = os.getenv("TWIN_TOPOLOGY_SOURCE", "tfs-api").strip().lower()
+
+
+def offline_descriptors_path() -> Optional[str]:
+    """The offline descriptor file the twin may fall back to when TeraFlowSDN does not answer.
+
+    Opt-in: only a file named in TWIN_DESCRIPTORS. Its devices are not the live network; the twin
+    labels a topology read from it topology_source "descriptors".
+    """
+    return os.getenv("TWIN_DESCRIPTORS", "").strip() or None
+
 
 logging.basicConfig(
     level=logging.INFO,
@@ -68,6 +79,7 @@ class NetworkDigitalTwinInstance:
         self.state = NDTIState.INITIALIZING
         self.created_at = time.time()
         self.last_sync_time = 0.0
+        self.last_sync_error: Optional[str] = None  # why the latest sync failed; the topology is then older
         self.tfs_client = tfs_client
         self.topology_source = "none"
         
@@ -88,19 +100,26 @@ class NetworkDigitalTwinInstance:
     def sync_from_physical(self) -> Dict[str, Any]:
         """Layer 1: Synchronize twin state with physical network via TFS."""
         with self._lock:
+            previous_state = self.state
             self.state = NDTIState.UPDATING
             topo_res = None
-            if TOPOLOGY_SOURCE == "rfc8345":
-                try:
-                    topo_res = to_twin_topology(self.tfs_client.get_rfc8345_networks())
-                    self.topology_source = "rfc8345"
-                except Exception as e:
-                    logger.warning(f"RFC 8345 topology unavailable ({e}); reading the TFS API instead")
-            if topo_res is None:
-                topo_res = self.tfs_client.get_topology_model()
-                # The client says whether TFS answered or its offline descriptor file did.
-                origin = getattr(self.tfs_client, "last_topology_origin", None)
-                self.topology_source = origin if isinstance(origin, str) and origin else "tfs-api"
+            try:
+                if TOPOLOGY_SOURCE == "rfc8345":
+                    try:
+                        topo_res = to_twin_topology(self.tfs_client.get_rfc8345_networks())
+                        self.topology_source = "rfc8345"
+                    except Exception as e:
+                        logger.warning(f"RFC 8345 topology unavailable ({e}); reading the TFS API instead")
+                if topo_res is None:
+                    topo_res = self.tfs_client.get_topology_model()
+                    # The client says whether TFS answered or its offline descriptor file did.
+                    origin = getattr(self.tfs_client, "last_topology_origin", None)
+                    self.topology_source = origin if isinstance(origin, str) and origin else "tfs-api"
+            except Exception as e:
+                # Nothing synced (TFS did not answer and no offline descriptors): the twin keeps what it had.
+                self.state = previous_state
+                self.last_sync_error = str(e)
+                raise
             if isinstance(topo_res, tuple):
                 nodes, links = topo_res
                 self.topology_shadow = {"nodes": nodes, "links": links}
@@ -115,6 +134,7 @@ class NetworkDigitalTwinInstance:
                     self.device_telemetry_shadow[d_uuid] = telem
             
             self.last_sync_time = time.time()
+            self.last_sync_error = None
             self.state = NDTIState.SYNCHRONIZED
             logger.info(f"NDTI {self.instance_id} synchronized: {len(self.topology_shadow.get('nodes', []))} nodes, {len(self.topology_shadow.get('links', []))} links.")
             return {
@@ -487,6 +507,12 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-CAPIF-Consumer")
         self.end_headers()
 
+    def _sync_failed(self, ndti: NetworkDigitalTwinInstance, exc: Exception):
+        """TeraFlowSDN did not answer: say so, and how old the topology is that the twin still has."""
+        self._set_headers(502)
+        self.wfile.write(json.dumps({"error": str(exc), "state": ndti.state, "topology_source": ndti.topology_source,
+                                     "last_sync_timestamp": ndti.last_sync_time or None}).encode("utf-8"))
+
     def do_OPTIONS(self):
         self._set_headers(200)
 
@@ -500,6 +526,8 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                 "status": "ok",
                 "twin_state": ndti.state if ndti else "absent",
                 "topology_source": ndti.topology_source if ndti else None,
+                "last_sync_timestamp": (ndti.last_sync_time or None) if ndti else None,
+                "last_sync_error": ndti.last_sync_error if ndti else None,
             }).encode("utf-8"))
             return
         
@@ -656,7 +684,11 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
             iid = data.get("instance_id", f"ndti-{uuid.uuid4().hex[:8]}")
             
             ndti = NetworkDigitalTwinInstance(iid, name, scope, self.tfs_client)
-            ndti.sync_from_physical()
+            try:
+                ndti.sync_from_physical()
+            except Exception as exc:
+                self._sync_failed(ndti, exc)
+                return
             self.ndti_manager[iid] = ndti
             
             self._set_headers(201)
@@ -676,7 +708,11 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                 self._set_headers(404)
                 self.wfile.write(b'{"error": "NDTI instance not found"}')
                 return
-            res = ndti.sync_from_physical()
+            try:
+                res = ndti.sync_from_physical()
+            except Exception as exc:
+                self._sync_failed(ndti, exc)
+                return
             self._set_headers(200)
             self.wfile.write(json.dumps(res, indent=2).encode("utf-8"))
             return
@@ -793,15 +829,12 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
 def run_digital_twin_server(port: int = 9100, tfs_host: str = "localhost", tfs_port: int = 8088, descriptor_fallback_path: Optional[str] = None):
     """Starts the Telecom Digital Twin API daemon."""
     rest_url = f"http://{tfs_host}:{tfs_port}"
+    # The offline descriptors are opt-in (TWIN_DESCRIPTORS); the bundled demo file is not used unasked.
+    descriptor_fallback_path = descriptor_fallback_path or offline_descriptors_path()
     if not descriptor_fallback_path:
-        candidates = [
-            os.getenv("TWIN_DESCRIPTORS", ""),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "6g_transport_tfs_descriptors.json"),
-            os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "6g_transport_tfs_descriptors.json"),
-            r"c:\CER_Intent\data\6g_transport_tfs_descriptors.json",
-        ]
-        descriptor_fallback_path = next((c for c in candidates if c and os.path.exists(c)), None)
-            
+        logger.info("No offline descriptor fallback (TWIN_DESCRIPTORS unset): when TeraFlowSDN does not "
+                    "answer, the twin keeps its last topology, or stays unsynchronized if it has none.")
+
     tfs_client = TfsApiClient(rest_url=rest_url, descriptor_fallback_path=descriptor_fallback_path)
     
     # Initialize default NDTI instance (3GPP TS 28.561)

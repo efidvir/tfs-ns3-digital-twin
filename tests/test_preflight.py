@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -140,6 +141,43 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(held["verdict"], "fail")
         failed = {c["id"] for c in held["checks"] if not c["ok"]}
         self.assertTrue({"bandwidth", "latency", "loss"} <= failed)
+
+    def test_services_that_name_devices_by_uuid_count_as_traffic(self):
+        # TeraFlowSDN's services name their devices by uuid; the RFC 8345 topology knows names only
+        names = {"uuid-of-region-a": "region-a", "uuid-of-edge": "edge"}
+        svc = service("backhaul", 600)
+        for ep, ref in zip(svc["service_endpoint_ids"], names):
+            ep["device_id"]["device_uuid"]["uuid"] = ref
+        elsewhere = service("elsewhere", 50)
+        elsewhere["service_endpoint_ids"][0]["device_id"]["device_uuid"]["uuid"] = "uuid-nobody-knows"
+        ndti = FakeNdti([svc, elsewhere])
+        ndti.tfs_client.get_device_details = lambda ref: {"name": names[ref]} if ref in names else (
+            device("MH-T261") if ref.startswith("radio-") else None)
+        res = pf.run_preflight(ndti, FakeRunner(), {"candidate": {
+            "slice_id": "s400", "src": "region-a", "dst": "edge", "bandwidth_mbps": 400}})
+        self.assertEqual([(f["service"], f["src"], f["dst"]) for f in res["network"]["existing_services"]],
+                         [("backhaul", "region-a", "edge")])
+        self.assertEqual(res["network"]["ignored_services"],
+                         [{"service": "elsewhere", "reason": "endpoints outside the synced topology"}])
+        self.assertEqual(res["verdict"], "fail")      # 600 + 400 Mbps do not fit a 770 Mbps hop
+
+    def test_services_meet_the_tfs_api_topology_by_uuid_and_any_name(self):
+        # The TFS-API topology carries uuids, and names TeraFlowSDN's RFC 8345 route would refuse (a space)
+        ids = {d["uuid"]: f"uuid-of-{d['uuid']}" for d in DEVICES}
+        ndti = FakeNdti([service("backhaul", 200)])
+        ndti.topology_shadow = {"nodes": [{**d, "uuid": ids[d["uuid"]], "name": d["name"].replace("region-a", "Region A")} for d in DEVICES],
+                                "links": [{**lk, "src_uuid": ids[lk["src_uuid"]], "dst_uuid": ids[lk["dst_uuid"]]} for lk in LINKS]}
+        for ep in ndti.tfs_client.services[0]["service_endpoint_ids"]:
+            ep["device_id"]["device_uuid"]["uuid"] = ids[ep["device_id"]["device_uuid"]["uuid"]]
+        outside = service("outside", 50)                                  # its far end is not in the synced topology
+        outside["service_endpoint_ids"][0]["device_id"]["device_uuid"]["uuid"] = ids["region-a"]
+        outside["service_endpoint_ids"][1]["device_id"]["device_uuid"]["uuid"] = "uuid-of-far-site"
+        ndti.tfs_client.services.append(outside)
+        res = pf.run_preflight(ndti, FakeRunner(), {"candidate": {"src": "Region A", "dst": "edge", "bandwidth_mbps": 100}})
+        self.assertEqual([(f["service"], f["src"], f["dst"]) for f in res["network"]["existing_services"]],
+                         [("backhaul", "Region_A", "edge")])
+        self.assertEqual([i["service"] for i in res["network"]["ignored_services"]], ["outside"])
+        self.assertEqual(pf.device_resolver([], mock.Mock(**{"get_device_details.return_value": {"name": "Far Site"}}))("u1"), "Far_Site")
 
     def test_the_floor_check_reads_the_lowest_modulation_reached(self):
         cand = pf.Candidate.from_request({"src": "a", "dst": "b", "bandwidth_mbps": 10, "acm_floor": "MCS8"})
