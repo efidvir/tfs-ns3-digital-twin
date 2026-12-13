@@ -26,6 +26,14 @@ logger = logging.getLogger("TfsApiClient")
 # How the twin introduces itself to TeraFlowSDN (shows up in controller and stand-in logs).
 USER_AGENT = "tfs-ns3-digital-twin/1.0"
 
+# How the Ceragon driver names a radio's sector ports (rf-sector-1, rf-sector-2, ...) and itself.
+RADIO_PORT_PREFIX = "rf-sector-"
+CERAGON_DRIVER = "DEVICEDRIVER_CERAGON"
+
+
+def _is_radio_port(name: Any) -> bool:
+    return str(name or "").lower().startswith(RADIO_PORT_PREFIX)
+
 
 class TfsApiClient:
     """Universal Northbound Client for ETSI TeraFlowSDN."""
@@ -58,13 +66,19 @@ class TfsApiClient:
         self._cached_descriptors: Optional[Dict[str, Any]] = None
         # Where the last topology came from: "tfs-api" or "descriptors" (offline file)
         self.last_topology_origin: Optional[str] = None
+        # Offline descriptors are opt-in: only a file the caller names. When TeraFlowSDN does not
+        # answer, their devices stand in for the network, so say so loudly.
         if self.descriptor_fallback_path and os.path.exists(self.descriptor_fallback_path):
             try:
                 with open(self.descriptor_fallback_path, "r", encoding="utf-8") as f:
                     self._cached_descriptors = json.load(f)
-                logger.info(f"Loaded offline fallback descriptors from: {self.descriptor_fallback_path}")
+                logger.warning(f"Offline descriptor fallback is on: {self.descriptor_fallback_path}. When "
+                               "TeraFlowSDN does not answer, its devices stand in for the network "
+                               "(topology_source 'descriptors').")
             except Exception as e:
                 logger.warning(f"Failed loading fallback descriptors: {e}")
+        elif self.descriptor_fallback_path:
+            logger.warning(f"Offline descriptors not found: {self.descriptor_fallback_path}; no offline fallback")
 
     # =========================================================================
     # 1. Connectivity & Discovery
@@ -139,8 +153,12 @@ class TfsApiClient:
     # 2. Topology Model Ingestion (for NS-3)
     # =========================================================================
 
-    def get_rfc8345_networks(self) -> Dict[str, Any]:
-        """RFC 8345 topology from TeraFlowSDN's ietf-network interface (HTTP basic auth)."""
+    def get_rfc8345_networks(self) -> Any:
+        """RFC 8345 topology from TeraFlowSDN's ietf-network interface (HTTP basic auth).
+
+        The reply as TeraFlowSDN sends it: one ``ietf-network:networks`` document, or (its libyang
+        renderer) a list of them, one per topology. ``rfc8345_import.to_twin_topology`` reads both.
+        """
         url = f"{self.rest_url}/restconf/data/ietf-network:networks/"
         auth = (os.getenv("TFS_USERNAME", "admin"), os.getenv("TFS_PASSWORD", "admin"))
         resp = self._session.get(url, auth=auth, timeout=self.timeout)
@@ -154,24 +172,29 @@ class TfsApiClient:
             devices: List of device dictionaries (uuid, name, device_type, endpoints, config_rules)
             links: List of link dictionaries (uuid, name, src_uuid, dst_uuid, rate, delay, medium)
         """
-        # Try REST API
-        url = f"{self.rest_url}/tfs-api/context/{context_name}/topology/{topology_name}"
+        # Try REST API: topology_details carries the devices and links (.../topology/<name> only their ids)
+        url = f"{self.rest_url}/tfs-api/context/{context_name}/topology_details/{topology_name}"
+        error = None
         try:
             resp = self._session.get(url, timeout=self.timeout)
             if resp.status_code == 200:
                 data = resp.json()
                 self.last_topology_origin = "tfs-api"
                 return self._parse_topology_json(data)
+            error = f"HTTP {resp.status_code}"
         except Exception as e:
+            error = str(e)
             logger.debug(f"REST get_topology_model error: {e}")
 
-        # Fallback to local descriptors
+        # Fallback to local descriptors (only when the caller named a file: opt-in)
         if self._cached_descriptors:
-            logger.info("Extracting topology model from offline descriptors fallback.")
+            logger.warning(f"TeraFlowSDN topology unavailable ({error}); using the offline descriptors "
+                           f"{self.descriptor_fallback_path} instead: these devices are not the live network.")
             self.last_topology_origin = "descriptors"
             return self._parse_topology_json(self._cached_descriptors)
 
-        raise RuntimeError(f"Could not retrieve topology {context_name}/{topology_name} via REST or local descriptors.")
+        raise RuntimeError(f"Could not retrieve topology {context_name}/{topology_name} from TeraFlowSDN "
+                           f"({error}), and no offline descriptors are configured.")
 
     def _parse_topology_json(self, data: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         raw_devices = data.get("devices", [])
@@ -179,13 +202,23 @@ class TfsApiClient:
 
         devices = []
         dev_index = {}
+        # TeraFlowSDN's links name their ends by endpoint uuid; the devices hold the endpoint names
+        endpoint_names: Dict[Tuple[str, str], str] = {}
+        sector_devices = set()  # devices that list their radio sectors as ports
         for idx, dev in enumerate(sorted(raw_devices, key=lambda d: d.get("name", d.get("device_id", {}).get("device_uuid", {}).get("uuid", "")))):
             uuid = dev.get("device_id", {}).get("device_uuid", {}).get("uuid", f"dev-{idx}")
             name = dev.get("name", uuid)
             dev_type = dev.get("device_type", "packet-router")
             oper_status = dev.get("device_operational_status", 1)
             endpoints = dev.get("device_endpoints", [])
-            
+            drivers = dev.get("device_drivers", [])
+            for ep in endpoints:
+                ep_uuid = ep.get("endpoint_id", {}).get("endpoint_uuid", {}).get("uuid")
+                if ep_uuid and ep.get("name"):
+                    endpoint_names[(uuid, ep_uuid)] = ep["name"]
+                if _is_radio_port(ep.get("name")):
+                    sector_devices.add(idx)
+
             # Extract config rules
             rules = {}
             for r in dev.get("device_config", {}).get("config_rules", []):
@@ -207,13 +240,17 @@ class TfsApiClient:
                 "endpoints": endpoints,
                 "num_endpoints": len(endpoints),
                 "config_rules": rules,
-                "is_ceragon": "ceragon" in name.lower() or dev_type == "microwave-radio-system" or 22 in dev.get("device_drivers", []),
+                # TeraFlowSDN's JSON names enums (DEVICEDRIVER_CERAGON); descriptor files may number them (22)
+                "is_ceragon": ("ceragon" in name.lower() or dev_type in ("microwave-radio-system", "ceragon-wireless")
+                               or 22 in drivers or CERAGON_DRIVER in drivers
+                               or idx in sector_devices),
             }
             dev_index[uuid] = idx
             dev_index[name] = idx
             devices.append(dev_entry)
 
         links = []
+        seen = set()
         for idx, link in enumerate(raw_links):
             ep_ids = link.get("link_endpoint_ids", [])
             if len(ep_ids) != 2:
@@ -229,9 +266,24 @@ class TfsApiClient:
 
             cap_gbps = link.get("total_capacity_gbps") or link.get("attributes", {}).get("total_capacity_gbps", 1.0)
             link_name = link.get("name", link.get("link_id", {}).get("link_uuid", {}).get("uuid", f"link-{idx}"))
+            ep_a = ep_ids[0].get("endpoint_uuid", {}).get("uuid", "port-0")
+            ep_b = ep_ids[1].get("endpoint_uuid", {}).get("uuid", "port-0")
+            ep_a = endpoint_names.get((devices[idx_a]["uuid"], ep_a), ep_a)
+            ep_b = endpoint_names.get((devices[idx_b]["uuid"], ep_b), ep_b)
 
-            # Determine medium and realistic latency
-            is_wireless = "wireless" in link_name.lower() or "mmwave" in link_name.lower() or "tail" in link_name.lower() or "ceragon" in link_name.lower()
+            # TeraFlowSDN may hold a link and its reverse as two links; the twin keeps one
+            if "port-0" not in (ep_a, ep_b):
+                key = tuple(sorted([(idx_a, ep_a), (idx_b, ep_b)]))
+                if key in seen:
+                    continue
+                seen.add(key)
+
+            # Determine medium and realistic latency: a radio sector at either end. The link's name counts
+            # only when neither device lists its sectors: names carry device names, and a cable to
+            # "ceragon-1" is a cable.
+            is_wireless = _is_radio_port(ep_a) or _is_radio_port(ep_b)
+            if idx_a not in sector_devices and idx_b not in sector_devices:
+                is_wireless = any(w in link_name.lower() for w in ("wireless", "mmwave", "tail", "ceragon"))
             delay = "0.5ms" if is_wireless else "1.5ms"
 
             links.append({
@@ -240,10 +292,10 @@ class TfsApiClient:
                 "name": link_name,
                 "src_index": idx_a,
                 "src_uuid": uuid_a,
-                "src_endpoint": ep_ids[0].get("endpoint_uuid", {}).get("uuid", "port-0"),
+                "src_endpoint": ep_a,
                 "dst_index": idx_b,
                 "dst_uuid": uuid_b,
-                "dst_endpoint": ep_ids[1].get("endpoint_uuid", {}).get("uuid", "port-0"),
+                "dst_endpoint": ep_b,
                 "total_capacity_gbps": float(cap_gbps),
                 "delay": delay,
                 "is_wireless": is_wireless,

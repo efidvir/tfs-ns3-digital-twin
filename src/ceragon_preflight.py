@@ -33,7 +33,7 @@ import logging
 import os
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("CeragonPreflight")
 
@@ -243,26 +243,54 @@ def _service_capacity_mbps(svc: Dict[str, Any]) -> Optional[float]:
     return None
 
 
-def existing_flows(services: List[Dict[str, Any]], model: NetModel, skip: str) -> Tuple[List[Flow], List[Dict[str, Any]]]:
-    """Active services with a committed bandwidth -> flows between their end devices."""
+def existing_flows(services: List[Dict[str, Any]], model: NetModel, skip: str, exclude: Optional[List[str]] = None,
+                   overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+                   node_of: Callable[[str], str] = _safe) -> Tuple[List[Flow], List[Dict[str, Any]]]:
+    """
+    Active services with a committed bandwidth -> flows between their end devices.
+    exclude    services to leave out (a what-if without them)
+    overrides  {service: {"bandwidth_mbps": N}}: a service at another rate (a negotiation that shrinks it)
+    node_of    the model's node for a service's device (TeraFlowSDN's services name devices by uuid)
+    """
     flows, ignored = [], []
+    leave_out = set(exclude or [])
+    overrides = overrides or {}
     for svc in services:
         name = svc.get("name") or svc.get("service_id", {}).get("service_uuid", {}).get("uuid")
         status = (svc.get("service_status") or {}).get("service_status", "")
         if name == skip or "ACTIVE" not in str(status):
             continue
+        if name in leave_out:
+            ignored.append({"service": name, "reason": "left out by the request (what-if)"})
+            continue
         eps = svc.get("service_endpoint_ids", []) or []
         rate = _service_capacity_mbps(svc)
+        if name in overrides and overrides[name].get("bandwidth_mbps") is not None:
+            rate = float(overrides[name]["bandwidth_mbps"])
         if len(eps) < 2 or not rate:
             ignored.append({"service": name, "reason": "no committed bandwidth" if not rate else "fewer than two endpoints"})
             continue
-        src = _safe(eps[0]["device_id"]["device_uuid"]["uuid"])
-        dst = _safe(eps[1]["device_id"]["device_uuid"]["uuid"])
+        src = node_of(eps[0]["device_id"]["device_uuid"]["uuid"])
+        dst = node_of(eps[1]["device_id"]["device_uuid"]["uuid"])
         if src not in model.nodes or dst not in model.nodes:
             ignored.append({"service": name, "reason": "endpoints outside the synced topology"})
             continue
         flows.append(Flow(_safe(name), src, dst, rate, EXISTING_DSCP, "existing", service=name))
     return flows, ignored
+
+
+def device_resolver(devices: List[Dict[str, Any]], client: Any) -> Callable[[str], str]:
+    """
+    A service's device -> its node in the model. TeraFlowSDN's services name their devices by uuid. The
+    TFS-API topology has those uuids; the RFC 8345 topology has names only, so ask the TFS-API once per uuid.
+    """
+    known = {str(d.get("uuid") or d.get("name")): _safe(d.get("name") or d.get("uuid")) for d in devices}
+
+    def node_of(ref: str) -> str:
+        if ref not in known:
+            known[ref] = _safe((client.get_device_details(ref) or {}).get("name") or ref)
+        return known[ref]
+    return node_of
 
 
 # ── Scenario text ────────────────────────────────────────────────────────────
@@ -381,7 +409,8 @@ def run_preflight(ndti: Any, runner: Any, body: Dict[str, Any]) -> Dict[str, Any
     """
     ndti     a NetworkDigitalTwinInstance (topology_shadow, tfs_client)
     runner   a CeragonNs3TwinRunner
-    body     {"candidate": {...}, "plan": {...}}
+    body     {"candidate": {...}, "plan": {...}, "exclude": [service, ...],
+              "overrides": {service: {"bandwidth_mbps": N}}}
     """
     cand = Candidate.from_request(body.get("candidate") or {})
     plan = load_site_plan(body.get("plan"))
@@ -409,7 +438,8 @@ def run_preflight(ndti: Any, runner: Any, body: Dict[str, Any]) -> Dict[str, Any
     except Exception as exc:  # the controller may not list services; simulate the slice alone
         logger.info("services unavailable: %s", exc)
         services = []
-    existing, ignored = existing_flows(services, model, skip=cand.slice_id)
+    existing, ignored = existing_flows(services, model, skip=cand.slice_id, exclude=body.get("exclude"),
+                                       overrides=body.get("overrides"), node_of=device_resolver(devices, client))
     slice_flow = Flow(_safe(cand.slice_id), src, dst, cand.bandwidth_mbps, cand.dscp, "slice")
 
     sim_time = float(plan["sim_time_s"])

@@ -77,9 +77,15 @@ class TestRfc8345Import(unittest.TestCase):
         self.assertEqual(plain["capacity_source"], "default")
         self.assertTrue(next(d for d in devices if d["uuid"] == "radio-a")["is_ceragon"])
 
-    def test_document_without_networks_is_rejected(self):
-        with self.assertRaises(ValueError):
-            to_twin_topology({"ietf-network:networks": {}})
+    def test_reply_without_networks_is_an_empty_topology(self):
+        # TeraFlowSDN answered and holds no topology: an empty twin, not an error that sends the twin elsewhere
+        self.assertEqual(to_twin_topology({"ietf-network:networks": {}}), ([], []))
+        self.assertEqual(to_twin_topology([]), ([], []))
+
+    def test_reply_that_is_not_rfc8345_is_rejected(self):
+        for reply in ({"error": "Topology(admin/admin) not found"}, [{"error": "x"}], "<html/>", None):
+            with self.assertRaises(ValueError):
+                to_twin_topology(reply)
 
 
 class TestTwinSyncAndLabels(unittest.TestCase):
