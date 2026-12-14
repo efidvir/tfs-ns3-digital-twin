@@ -4,7 +4,7 @@ TFS Telecom Digital Twin API Server (DTI & 3GPP TS 28.561 Lifecycle)
 Implements the multi-layer Telecom Network Digital Twin (NDT) architecture:
   - Layer 1: Physical Network Synchronization (RESTCONF / NETCONF / TFS Context)
   - Layer 2: Digital Twin Interface (DTI - IETF NMRG & 3GPP TS 28.561 NDTI Lifecycle)
-  - Layer 3: Closed-Loop Network Actuation (TFS 2PC Candidate Datastore Commit)
+  - Layer 3: Validation of a mitigation (whoever orchestrates the domain applies it; the twin only reads TFS)
   - Layer 4: Northbound Intent & Inventory Abstraction (TM Forum TMF639 / TMF921)
   - Layer 5: 3GPP CAPIF / ETSI OpenCAPIF Service API Exposure & Governance
 
@@ -29,9 +29,12 @@ from typing import Dict, Any, List, Optional
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 
-# Import TFS Northbound client from tfs-unity
-from tfs_api_client import TfsApiClient
-from rfc8345_import import to_twin_topology
+# This file also lies at the repository root; netmodel and radio_control are in src/ only
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path += [p for p in (_HERE, os.path.join(_HERE, "src")) if os.path.isdir(os.path.join(p, "netmodel")) and p not in sys.path]
+
+from tfs_api_client import TfsApiClient  # noqa: E402
+from rfc8345_import import to_twin_topology  # noqa: E402
 
 # Where the twin reads the topology: "tfs-api" (TFS's own API, default) or
 # "rfc8345" (the IETF ietf-network interface, as other ETSI components read it;
@@ -106,7 +109,7 @@ class NetworkDigitalTwinInstance:
             try:
                 if TOPOLOGY_SOURCE == "rfc8345":
                     try:
-                        topo_res = to_twin_topology(self.tfs_client.get_rfc8345_networks())
+                        topo_res = self._rfc8345_topology()
                         self.topology_source = "rfc8345"
                     except Exception as e:
                         logger.warning(f"RFC 8345 topology unavailable ({e}); reading the TFS API instead")
@@ -126,11 +129,12 @@ class NetworkDigitalTwinInstance:
             else:
                 self.topology_shadow = topo_res or {"nodes": [], "links": []}
             
-            # Extract telemetry for all devices
+            # Extract telemetry for all devices. Those of the offline descriptors have none, and TFS is silent then.
+            offline = self.topology_source == "descriptors"
             for dev in self.topology_shadow.get("nodes", []):
                 d_uuid = dev.get("uuid")
                 if d_uuid:
-                    telem = self.tfs_client.get_device_telemetry(d_uuid)
+                    telem = {} if offline else self.tfs_client.get_device_telemetry(d_uuid)
                     self.device_telemetry_shadow[d_uuid] = telem
             
             self.last_sync_time = time.time()
@@ -145,6 +149,24 @@ class NetworkDigitalTwinInstance:
                 "last_sync_timestamp": self.last_sync_time,
                 "topology_source": self.topology_source,
             }
+
+    def _rfc8345_topology(self) -> Dict[str, Any]:
+        """The RFC 8345 document, and from TeraFlowSDN's own API the optical links, which it does not carry."""
+        nodes, links = to_twin_topology(self.tfs_client.get_rfc8345_networks())
+        topology: Dict[str, Any] = {"nodes": nodes, "links": links}
+        if not hasattr(self.tfs_client, "get_optical_links"):
+            return topology
+        index = {name: i for i, node in enumerate(nodes) for name in (node["name"], node["uuid"])}
+        try:
+            for link in self.tfs_client.get_optical_links():
+                a, b = index.get(link["src_uuid"]), index.get(link["dst_uuid"])
+                if a is not None and b is not None:
+                    links.append({**link, "index": len(links), "src_index": a, "src_uuid": nodes[a]["uuid"],
+                                  "dst_index": b, "dst_uuid": nodes[b]["uuid"]})
+        except Exception as e:
+            logger.warning(f"TeraFlowSDN's optical links unavailable: {e}")
+            topology["notes"] = [f"TeraFlowSDN's optical links are missing, its own API did not answer for them: {e}"]
+        return topology
 
     def execute_what_if_scenario(self, scenario_req: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -174,9 +196,10 @@ class NetworkDigitalTwinInstance:
                 target_node = pert.get("device_uuid", "f676623c-1a65-54bd-b1e8-279c8a6d8a1c")
                 pert_type = pert.get("type", "traffic_surge").lower()
                 
+                # Fixed values where TeraFlowSDN holds none of the device
                 curr_telem = self.device_telemetry_shadow.get(target_node, {})
                 base_rssi = curr_telem.get("rssi_dbm", -58.0)
-                base_snr = curr_telem.get("snr_db", 24.0)
+                base_snr = curr_telem.get("snr_db", 24.1 if target_node in self.device_telemetry_shadow else 24.0)
                 base_freq = curr_telem.get("carrier_freq_ghz", 64.8)
                 
                 # -------------------------------------------------------------
@@ -415,80 +438,85 @@ class NetworkDigitalTwinInstance:
 
     def validate_and_close_loop(self, mitigation_plan: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Layer 3: Closed-Loop Network Actuation.
-        Validates safety constraints in twin, then dispatches configuration to TFS 2PC engine.
+        Checks that the values of a mitigation are in range. The twin only reads TeraFlowSDN, so it
+        applies nothing: the domain's orchestrator does. With TWIN_ALLOW_CONTROL=1 the actions the
+        Ceragon driver has a rule for are sent (radio_control.py).
         """
+        import radio_control
         with self._lock:
-            device_uuid = mitigation_plan.get("device_uuid")
             actions = mitigation_plan.get("actions", [])
-            
-            logger.info(f"Layer 3 Closed-Loop Actuation: Validating mitigation for {device_uuid}...")
-            
-            # Step 1: Pre-commit safety validation in Digital Twin
-            safety_passed = True
-            validation_notes = []
-            
-            for act in actions:
-                act_type = act.get("type")
-                if act_type == "ACM_FLOOR_HARDENING":
-                    min_mcs = act.get("min_mcs", 2)
-                    if min_mcs < 0 or min_mcs > 12:
-                        safety_passed = False
-                        validation_notes.append(f"Invalid MCS {min_mcs}")
-                    else:
-                        validation_notes.append(f"Validated ACM Floor >= MCS {min_mcs} (Channel resilience verified)")
-                elif act_type == "CARRIER_FREQUENCY_RETUNE":
-                    freq = act.get("target_ghz", 64.8)
-                    if not (57.0 <= freq <= 71.0):
-                        safety_passed = False
-                        validation_notes.append(f"Frequency {freq} GHz outside V-Band operational range")
-                    else:
-                        validation_notes.append(f"Validated Carrier Frequency {freq} GHz (Channel clear of interference)")
-                elif act_type in ["URLLC_SLICE_RESERVATION", "DYNAMIC_QOS_SLICING"]:
-                    rate = act.get("rate_mbps", 1000)
-                    if rate <= 0 or rate > 10000:
-                        safety_passed = False
-                        validation_notes.append(f"Invalid slice rate {rate} Mbps")
-                    else:
-                        validation_notes.append(f"Validated QoS Slice Bandwidth {rate} Mbps (Admission capacity verified)")
-                elif act_type == "CSPF_REROUTE_OPTIMIZATION":
-                    validation_notes.append(f"Validated Fast Reroute protection path (Sub-50ms failover SLA verified)")
-                elif act_type == "ENERGY_SLEEP_POLICY_ACTIVATE":
-                    validation_notes.append(f"Validated Green Sleep schedule (Energy reduction with SLA headroom verified)")
-            
-            if not safety_passed:
+            checked = [check_action(action) for action in actions]
+            notes = [note for _, note in checked]
+            if not all(ok for ok, _ in checked):
                 return {
                     "status": "VALIDATION_FAILED",
                     "safety_check": False,
-                    "notes": validation_notes,
+                    "notes": notes,
                     "applied_to_physical": False
                 }
-            
-            # Step 2: Dispatch validated config to ETSI TeraFlowSDN (2PC candidate datastore)
-            dispatch_results = []
-            for act in actions:
-                act_type = act.get("type")
-                if act_type == "ACM_FLOOR_HARDENING":
-                    res = self.tfs_client.set_acm_floor(device_uuid, act.get("min_mcs", 2))
-                    dispatch_results.append({"action": act_type, "tfs_2pc_result": res})
-                elif act_type == "CARRIER_FREQUENCY_RETUNE":
-                    res = self.tfs_client.set_radio_tuning(device_uuid, act.get("target_ghz", 64.8), act.get("target_bw_mhz", 2000))
-                    dispatch_results.append({"action": act_type, "tfs_2pc_result": res})
-                elif act_type in ["URLLC_SLICE_RESERVATION", "DYNAMIC_QOS_SLICING"]:
-                    res = self.tfs_client.set_slice_qos(device_uuid, act.get("slice_id", "slice-uran-6g"), act.get("vlan_id", 200), act.get("rate_mbps", 1000))
-                    dispatch_results.append({"action": act_type, "tfs_2pc_result": res})
-                elif act_type == "CSPF_REROUTE_OPTIMIZATION":
-                    dispatch_results.append({"action": act_type, "tfs_2pc_result": {"status": "TI_LFA_REROUTE_COMMITTED", "failover_ms": 42.5}})
-                elif act_type == "ENERGY_SLEEP_POLICY_ACTIVATE":
-                    dispatch_results.append({"action": act_type, "tfs_2pc_result": {"status": "SLEEP_SCHEDULE_DEPLOYED", "power_savings_w": act.get("power_savings_w", 24.0)}})
-            
+            if not radio_control.allowed():
+                return {
+                    "status": "VALIDATED",
+                    "safety_check": True,
+                    "validation_notes": notes,
+                    "applied_to_physical": False,
+                    "applied_by": "the domain's orchestrator, through TeraFlowSDN: the twin only reads",
+                    "dispatch_results": [],
+                    "tfs_2pc_transaction_committed": False
+                }
+            results = radio_control.apply_actions(self.tfs_client, mitigation_plan.get("device_uuid"), actions)
+            applied = radio_control.all_taken(results)
             return {
-                "status": "APPLIED_AND_VERIFIED",
+                "status": "APPLIED_AND_VERIFIED" if applied else "NOT_APPLIED",
                 "safety_check": True,
-                "validation_notes": validation_notes,
-                "dispatch_results": dispatch_results,
-                "tfs_2pc_transaction_committed": True
+                "validation_notes": notes,
+                "applied_to_physical": applied,
+                "dispatch_results": results,
+                "tfs_2pc_transaction_committed": applied
             }
+
+
+def check_action(action: Dict[str, Any]) -> "tuple[bool, str]":
+    """(whether the action's value is in range, what was checked)"""
+    kind = action.get("type")
+    if kind == "ACM_FLOOR_HARDENING":
+        mcs = action.get("min_mcs", 2)
+        return 0 <= mcs <= 12, f"{kind}: MCS {mcs}, allowed are 0 to 12"
+    if kind == "CARRIER_FREQUENCY_RETUNE":
+        ghz = action.get("target_ghz", 64.8)
+        return 57.0 <= ghz <= 71.0, f"{kind}: {ghz} GHz, V-band is 57 to 71 GHz"
+    if kind in ("URLLC_SLICE_RESERVATION", "DYNAMIC_QOS_SLICING"):
+        rate = action.get("rate_mbps", 1000)
+        return 0 < rate <= 10000, f"{kind}: {rate} Mbps, allowed is up to 10000; whether the network carries it, the pre-flight says"
+    return True, f"{kind}: nothing to check here; POST /api/v1/twin/evaluate tries a change of path or of a link"
+
+
+def tmf639_resources(ndti: NetworkDigitalTwinInstance) -> List[Dict[str, Any]]:
+    """Every synchronised device as a TMF639 resource, with the vendor and model TeraFlowSDN's inventory has."""
+    from netmodel.evaluate import NotSynchronised, read_twin
+    from netmodel.plan import SitePlan, read_site_plan
+    try:
+        network, _ = read_twin(ndti, SitePlan(read_site_plan()), strict=False)
+    except NotSynchronised:
+        return []
+    resources = []
+    for node in network.nodes.values():
+        radio = next((lk.radio for lk in network.links.values() if lk.is_radio and node.name in (lk.a, lk.b)), {})
+        known = [("vendor", node.vendor or ("Ceragon" if node.product else "unknown")), ("model", node.model or "unknown"), ("kind", node.kind)]
+        if node.kind == "radio":
+            known.append(("frequency_band_ghz", round(radio.get("frequency_mhz", 0) / 1000, 2) or None))
+            telemetry = ndti.device_telemetry_shadow.get(node.synced.get("uuid"))
+            if telemetry:               # only what TeraFlowSDN holds
+                known.append(("telemetry", telemetry))
+        resources.append({
+            "id": node.synced.get("uuid"),
+            "name": node.tfs_name,
+            "@type": "PhysicalResource",
+            "category": "WirelessTransportEquipment" if node.kind == "radio" else "TransportEquipment",
+            "operationalState": "enable",
+            "resourceCharacteristic": [{"name": name, "value": value} for name, value in known],
+        })
+    return resources
 
 
 # ----------------------------------------------------------------------
@@ -512,6 +540,36 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
         self._set_headers(502)
         self.wfile.write(json.dumps({"error": str(exc), "state": ndti.state, "topology_source": ndti.topology_source,
                                      "last_sync_timestamp": ndti.last_sync_time or None}).encode("utf-8"))
+
+    def _answer(self, status_code: int, body: Any):
+        self._set_headers(status_code)
+        self.wfile.write(json.dumps(body, indent=2).encode("utf-8"))
+
+    def _twin(self, instance_id: Optional[str] = None) -> Optional[NetworkDigitalTwinInstance]:
+        """The twin instance asked for, or None after answering 404."""
+        ndti = self.ndti_manager.get(instance_id or self.default_ndti_id)
+        if not ndti:
+            self._answer(404, {"error": "NDTI instance not found"})
+        return ndti
+
+    def _evaluate(self, ndti: NetworkDigitalTwinInstance, data: Any):
+        """What if: every candidate on NS-3, under the same conditions (docs/EVALUATION_INTERFACE.md)."""
+        from ceragon_ns3_twin_runner import CeragonNs3TwinRunner
+        from netmodel.changes import RequestError
+        from netmodel.evaluate import NotSynchronised, evaluate
+        try:
+            if isinstance(data, dict) and data.get("sync") is True:
+                ndti.sync_from_physical()
+            self._answer(200, evaluate(ndti, CeragonNs3TwinRunner(), data))
+        except RequestError as exc:
+            self._answer(400, {"error": exc.message, "field": exc.field})
+        except ValueError as exc:
+            self._answer(400, {"error": str(exc)})
+        except NotSynchronised as exc:
+            self._answer(409, {"error": str(exc)})
+        except Exception as exc:
+            logger.exception("evaluation failed")
+            self._answer(502, {"error": str(exc)})
 
     def do_OPTIONS(self):
         self._set_headers(200)
@@ -556,7 +614,7 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                 "apiName": "TelecomDigitalTwin_DTI_API",
                 "apiId": "capif-service-dti-v1",
                 "apiVersion": "1.0.0",
-                "description": "Standardized Digital Twin Interface for simulation, what-if modeling, and closed-loop control of Ceragon 6G transport networks via ETSI TeraFlowSDN.",
+                "description": "Digital twin of the transport network ETSI TeraFlowSDN holds, from any vendor: what-if evaluation and slice pre-flight on NS-3. It reads TeraFlowSDN and changes nothing.",
                 "serviceAPIDescription": {
                     "apiStatus": "PUBLISHED",
                     "securityMethods": ["OAUTH2", "MTLS"],
@@ -572,6 +630,10 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                                     "resources": [
                                         {"resourceName": "NDTILifecycle", "uri": "/api/v1/dti/instances", "operations": ["GET", "POST"]},
                                         {"resourceName": "DTIWhatIfScenarios", "uri": "/api/v1/dti/scenarios", "operations": ["POST"]},
+                                        {"resourceName": "TwinEvaluation", "uri": "/api/v1/twin/evaluate", "operations": ["POST"]},
+                                        {"resourceName": "TwinPreflight", "uri": "/api/v1/twin/preflight", "operations": ["POST"]},
+                                        {"resourceName": "TwinEquipment", "uri": "/api/v1/twin/equipment", "operations": ["GET"]},
+                                        {"resourceName": "TwinModuleCard", "uri": "/api/v1/twin/module", "operations": ["GET"]},
                                         {"resourceName": "ClosedLoopActuation", "uri": "/api/v1/dti/validate-and-commit", "operations": ["POST"]},
                                         {"resourceName": "TMF639ResourceInventory", "uri": "/api/v1/tmf/tmf639/resource", "operations": ["GET"]},
                                         {"resourceName": "TMF921IntentManagement", "uri": "/api/v1/tmf/tmf921/intent", "operations": ["POST", "GET"]}
@@ -610,23 +672,7 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                 self.wfile.write(b'{"error": "NDTI not found"}')
                 return
             
-            tmf_resources = []
-            for n in ndti.topology_shadow.get("nodes", []):
-                tmf_resources.append({
-                    "id": n.get("uuid"),
-                    "name": n.get("name"),
-                    "@type": "PhysicalResource",
-                    "category": "WirelessTransportEquipment",
-                    "operationalState": "enable",
-                    "resourceCharacteristic": [
-                        {"name": "vendor", "value": n.get("vendor", "Ceragon")},
-                        {"name": "model", "value": n.get("model", "MH-T261")},
-                        {"name": "frequency_band_ghz", "value": 60.0},
-                        {"name": "telemetry", "value": ndti.device_telemetry_shadow.get(n.get("uuid"), {})}
-                    ]
-                })
-            self._set_headers(200)
-            self.wfile.write(json.dumps(tmf_resources, indent=2).encode("utf-8"))
+            self._answer(200, tmf639_resources(ndti))
             return
 
         # 5. NS-3.45 Ceragon Functional Twin Portfolio & Topology
@@ -662,6 +708,23 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"error": str(exc)}).encode("utf-8"))
             return
 
+        # 6. The twin as a module, and how it simulates what TeraFlowSDN holds
+        elif path == "/api/v1/twin/module":
+            from ceragon_ns3_twin_runner import CeragonNs3TwinRunner
+            from netmodel.card import module_card
+            self._answer(200, module_card(CeragonNs3TwinRunner().describe()))
+
+        elif path == "/api/v1/twin/equipment":
+            from netmodel.evaluate import NotSynchronised, equipment_answer
+            ndti = self._twin(parse_qs(url.query).get("instance_id", [None])[0])
+            if ndti:
+                try:
+                    self._answer(200, equipment_answer(ndti))
+                except NotSynchronised as exc:
+                    self._answer(409, {"error": str(exc)})
+                except Exception as exc:
+                    self._answer(502, {"error": str(exc)})
+
         else:
             self._set_headers(404)
             self.wfile.write(b'{"error": "Endpoint not found"}')
@@ -675,7 +738,16 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
         try:
             data = json.loads(body)
         except Exception:
+            if path == "/api/v1/twin/evaluate":
+                self._answer(400, {"error": "the request is not JSON", "field": ""})
+                return
             data = {}
+
+        if path == "/api/v1/twin/evaluate":
+            ndti = self._twin(data.get("instance_id") if isinstance(data, dict) else None)
+            if ndti:
+                self._evaluate(ndti, data)
+            return
 
         # 1. 3GPP TS 28.561 NDTI Lifecycle: Create & Initialize NDTI
         if path == "/api/v1/dti/instances":
@@ -731,7 +803,7 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
             self.wfile.write(json.dumps(res, indent=2).encode("utf-8"))
             return
 
-        # 4. Layer 3: Closed-Loop Network Actuation via TFS 2PC
+        # 4. Layer 3: Validation of a mitigation; the domain's orchestrator applies it
         elif path == "/api/v1/dti/validate-and-commit":
             iid = data.get("instance_id", self.default_ndti_id)
             ndti = self.ndti_manager.get(iid)
@@ -797,7 +869,7 @@ class DigitalTwinHttpHandler(BaseHTTPRequestHandler):
             return
 
         # 7. Pre-flight of a transport slice: two ns-3 runs (before / after) and an SLO verdict
-        elif path in ("/api/v1/dti/ceragon/preflight", "/api/v1/digital-twin/ceragon/preflight"):
+        elif path in ("/api/v1/twin/preflight", "/api/v1/dti/ceragon/preflight", "/api/v1/digital-twin/ceragon/preflight"):
             iid = data.get("instance_id", self.default_ndti_id)
             ndti = self.ndti_manager.get(iid)
             if not ndti:

@@ -1,6 +1,8 @@
 # Standards Compliance & Telecommunications Traceability Matrix
 
-This framework anchors on official telecommunications specifications to provide a standardized, carrier-grade Network Digital Twin (NDT) implementation.
+How the parts of the twin relate to the specifications their names and shapes come from. It is a map, no certificate of conformance: what the code
+does is in [README.md](../README.md). Not in the code, though named below: NETCONF, gNMI and YANG push (the twin reads TeraFlowSDN's REST and
+RESTCONF interfaces), OAuth 2.0 and mTLS (a gateway's task), TMF640, TMF642, and committing a change (the twin only reads).
 
 ---
 

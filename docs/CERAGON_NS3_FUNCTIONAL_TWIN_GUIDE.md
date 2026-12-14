@@ -178,6 +178,9 @@ When `EnableSync(ptpEnabled, synceEnabled, profile)` is configured (`F_SYNC`), `
 
 ## 4. Declarative `.twin` Topology Format
 
+> This section describes an earlier grammar. The program reads the one in [the module's README](../ns3_ceragon/contrib/ceragon/README.md#networks-with-other-equipment)
+> and [its manual](../ns3_ceragon/contrib/ceragon/doc/ceragon.rst): links go by their two ends, and what happens to them is an `event`.
+
 `CeragonTwinHelper` reads declarative `.twin` specifications (whitespace-tokenized, `#` comments) and constructs the full ns-3 simulation:
 
 ```text
@@ -228,7 +231,7 @@ This builds:
 
 ### 5.2 C++ Unit & System Test Suite (`test/ceragon-test-suite.cc`)
 
-Run all 11 test cases:
+Run all test cases. The table has the first 11, [the module's manual](../ns3_ceragon/contrib/ceragon/doc/ceragon.rst) has those that came later:
 
 ```bash
 ./ns3 run --no-build "test-runner --suite=ceragon --verbose"

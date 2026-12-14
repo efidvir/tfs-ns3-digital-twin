@@ -14,7 +14,11 @@ RESTCONF adapter (`ceragon_tfs_adapter/portfolio.py`).
 | MultiHaul TG | MH-T260/T261/T265/T280, MH-N265/N366/N367 | `siklu_tg` | 802.11ad MCS1–12, 60 GHz O2 absorption, beamforming, pole sway, beam tracking, topology scan, mesh, active-backup |
 
 Unlisted variants (`IP-50XYZ`, `EH-9010FX`, `MH-N368`, …) resolve to a family
-fallback, exactly like the adapter.
+fallback, exactly like the adapter. A name that is no product and no `radio-model`
+runs as a plain 23 GHz radio, and the report says so under `errors`.
+
+Other equipment is simulated too: radios of any vendor, routers, fibre, copper, PON.
+See [Networks with other equipment](#networks-with-other-equipment).
 
 ## Layout
 
@@ -33,8 +37,8 @@ contrib/ceragon/
 ├── helper/
 │   ├── ceragon-helper.{h,cc}           # portfolio-driven hop installation
 │   └── ceragon-twin-helper.{h,cc}      # .twin topology -> network, events, telemetry, JSON
-├── examples/                           # 6 scenarios + topologies/metro-ring.twin
-├── test/ceragon-test-suite.cc          # 11 test cases
+├── examples/                           # 6 scenarios + topologies/{metro-ring,mixed-network}.twin
+├── test/ceragon-test-suite.cc          # 17 test cases
 └── doc/ceragon.rst                     # ns-3 model documentation (Sphinx)
 ```
 
@@ -61,6 +65,81 @@ Dependencies: `core network internet traffic-control mobility point-to-point app
 ./ns3 run "ceragon-twin-from-file --topology=contrib/ceragon/examples/topologies/metro-ring.twin --simTime=12 --telemetry=t.csv"
 ./ns3 run "ceragon-twin-from-file --listPortfolio"
 ```
+
+## Networks with other equipment
+
+A `.twin` file describes any transport network. `radio-model` is a radio of any vendor, `wire` every
+other link, and `route` the path of a flow. All are optional.
+
+```
+radio-model <name> band=MW|E|V [freq=MHz] [bw=MHz] [carriers=N] [maxmod=..] [minmod=..]
+            [txpower=dBm] [antenna=m] [nf=dB] [latency=us] [capacity=Mbps] [duplex=fdd|tdd]
+link  <a> <b> model=<name> [queue=<n>p [queueback=<n>p, b to a]] [name=<word>] ...
+wire  <a> <b> [rate=10Gbps] [rateback=<rate b to a>] [delay=5us] [loss=<percent>]
+              [queue=<n>p [queueback=<n>p, b to a]] [medium=<word>] [name=<word>]
+route <flow> <n1> <n2> ... <nk>
+flow  <name> <src> <dst> <rate> [dscp=..] [size=..] [start=..] [stop=..] [spacing=even|random]
+```
+
+- **radio-model** has the propagation, adaptive modulation, queues and link options of our radios, and
+  no limit of a product. What the line leaves out gets a plain value for the band, not the figure of
+  any product, and the report lists it as `assumed`; its power consumption is always such a value.
+  An option on the `link` line wins. The name of one of our products means the product, unless a
+  `radio-model` line defines it.
+- **link**: `queue` is the room of each of the eight classes in front of the air (`200p`, or `500kB`), `queueback` another
+  size for the way from b to a. Without it a class holds 1000 packets, which at 100 Mbps wait for 0.1 s: in a short storm
+  that can be all a storm would cost.
+- **wire**: `rate` is a to b, `rateback` b to a. `loss` is the share of packets lost on the way and
+  `queue` one plain FIFO (`200p`, or `500kB`), both per direction; `queueback` is another size for the
+  way from b to a. Give the queue of the real port:
+  without it ns-3's default holds 10240 packets, and a slow wire can be overloaded for seconds before
+  a packet is lost. `medium` only goes into the report. A shared medium (PON, coax) is a wire with the
+  shared rates to a node at the splitter, and a wire from there to every end.
+- **route** pins a flow to a path, so that two flows between the same ends can take different ones.
+  A pinned flow does not move: while a link of its path is down, its packets are lost. Other flows take
+  ns-3's shortest path, as ever, and move when a radio link fails, with the limits listed in
+  [the manual](doc/ceragon.rst): where the path is known, give the route.
+- **flow**: its packets leave evenly spaced, or with `spacing=random` at random moments at the same rate
+  on average, as those of many users do. Evenly spaced flows share a full queue by their rhythm: one may
+  lose nothing beside one that loses a third. Use `random` where a link may be overloaded.
+- **Parallel links** between the same two nodes are numbered: radio links first, then wires, each in
+  file order. `b` is the first link to b, `b:2` the second, in `route`, `tsn`, `slice` and `event`
+  and in the report (`a->b:2`). A link with `name=<word>` is also `b:<word>`.
+
+```
+radio-model partner-18g band=MW freq=18000 bw=56 maxmod=2048QAM txpower=22 antenna=0.6 nf=6 capacity=400
+node pe-1 host 0    0
+node m-1  host 10   0
+node m-2  host 7000 0
+node pe-2 host 7010 0
+wire pe-1 pe-2 rate=10Gbps delay=49us queue=2000p medium=fibre
+wire pe-1 pe-2 rate=1Gbps rateback=100Mbps delay=200us loss=0.1 medium=copper name=old
+wire pe-1 m-1  rate=1Gbps
+link m-1  m-2  model=partner-18g
+wire m-2  pe-2 rate=1Gbps
+flow video  pe-1 pe-2 300Mbps dscp=34 start=0.5
+flow backup pe-1 pe-2 100Mbps dscp=0  start=0.5
+flow timing pe-1 pe-2 5Mbps   dscp=46 start=0.5
+route video  pe-1 pe-2
+route backup pe-1 m-1 m-2 pe-2
+route timing pe-1 pe-2:old
+rain 2 4 60
+```
+
+A larger one, with PON, coax and one of our radios, is in
+[`mixed-network.twin`](examples/topologies/mixed-network.twin).
+
+In the JSON report, beside what was there:
+
+| Where | Field | Meaning |
+|---|---|---|
+| `wires` | `link`, `medium`, `rate_mbps`, `carried_mbps`, `utilisation_pct`, `tx_packets`, `drops`, `lost` | one entry per direction; load with headers, averaged while the flows send; `drops` had no room in the queue, `lost` is `loss=` |
+| `links` | `carried_mbps`, `utilisation_pct` | the same for radio links, against their average capacity |
+| `flows` | `p99_delay_ms`, `max_delay_ms` | 99 % of the packets were not slower (rounded up to 5 us); the slowest one |
+| `flows` | `path`, `path_changes` | the path at the start, written as in `route`; then time and path of every change, an empty path while there is no way |
+| `radio_models` | the options, `assumed` | what each `radio-model` was simulated with, and what its line left out |
+| `errors` | `line 12: route video: no link from p-1 to pe-2` | a route that cannot be followed; its flow is not simulated |
+| `errors` | `line 7: link a b: no product and no radio-model is called 'X', ...` | the link runs, with a plain 23 GHz radio |
 
 ## C++ API in 10 lines
 

@@ -6,3 +6,7 @@ metadata:
 data:
   site_plan.json: |
     {{- toPrettyJson .Values.twin.sitePlan | nindent 4 }}
+  {{- with .Values.twin.equipment }}
+  equipment.json: |
+    {{- toPrettyJson . | nindent 4 }}
+  {{- end }}

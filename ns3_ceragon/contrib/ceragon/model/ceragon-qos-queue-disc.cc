@@ -84,6 +84,7 @@ CeragonQosQueueDisc::CeragonQosQueueDisc()
       m_strictQueues(2),
       m_quantum(1600),
       m_queueLimit(1000),
+      m_queueSize(QueueSizeUnit::PACKETS, 0),
       m_drrPos(0),
       m_drrFresh(true),
       m_guardBand(true),
@@ -132,6 +133,17 @@ CeragonQosQueueDisc::SetQueueWeight(uint8_t queue, uint32_t weight)
 {
     NS_ASSERT(queue < N_QUEUES);
     m_weights[queue] = std::max<uint32_t>(1, weight);
+}
+
+void
+CeragonQosQueueDisc::SetQueueSize(QueueSize size)
+{
+    m_queueSize = size;
+    // No limit of the whole before that of its queues. It counts packets, and a packet is a byte at least
+    const uint64_t all = uint64_t{N_QUEUES} * size.GetValue();
+    SetMaxSize(QueueSize(QueueSizeUnit::PACKETS,
+                         static_cast<uint32_t>(
+                             std::min<uint64_t>(all, std::numeric_limits<uint32_t>::max()))));
 }
 
 void
@@ -476,7 +488,10 @@ CeragonQosQueueDisc::CheckConfig()
     {
         ObjectFactory factory;
         factory.SetTypeId("ns3::DropTailQueue<QueueDiscItem>");
-        factory.Set("MaxSize", QueueSizeValue(QueueSize(QueueSizeUnit::PACKETS, m_queueLimit)));
+        factory.Set("MaxSize",
+                    QueueSizeValue(m_queueSize.GetValue()
+                                       ? m_queueSize
+                                       : QueueSize(QueueSizeUnit::PACKETS, m_queueLimit)));
         for (uint32_t i = 0; i < N_QUEUES; ++i)
         {
             AddInternalQueue(factory.Create<InternalQueue>());

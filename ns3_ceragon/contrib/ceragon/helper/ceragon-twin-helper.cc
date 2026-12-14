@@ -8,18 +8,26 @@
 #include "ns3/applications-module.h"
 #include "ns3/ceragon-radio-channel.h"
 #include "ns3/double.h"
+#include "ns3/error-model.h"
 #include "ns3/internet-module.h"
 #include "ns3/ipv4-flow-classifier.h"
 #include "ns3/log.h"
 #include "ns3/mobility-module.h"
 #include "ns3/point-to-point-helper.h"
+#include "ns3/point-to-point-net-device.h"
 #include "ns3/simulator.h"
 #include "ns3/string.h"
+#include "ns3/traffic-control-layer.h"
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
+#include <iterator>
+#include <set>
 #include <sstream>
+#include <stdexcept>
+#include <tuple>
 
 namespace ns3
 {
@@ -82,6 +90,139 @@ OptB(const std::map<std::string, std::string>& o, const std::string& k, bool def
     return it->second == "1" || it->second == "true" || it->second == "yes" || it->second == "on";
 }
 
+/// A plain number within its limits: "18000", not "18GHz"
+double
+OptNumber(const std::map<std::string, std::string>& o,
+          const std::string& k,
+          double def,
+          double lowest,
+          double highest)
+{
+    auto it = o.find(k);
+    if (it == o.end())
+    {
+        return def;
+    }
+    std::istringstream is(it->second);
+    double v = 0.0;
+    if (!(is >> v) || !is.eof() || v < lowest || v > highest)
+    {
+        std::ostringstream msg;
+        msg << k << "=" << it->second << " must be a number from " << lowest << " to " << highest;
+        throw std::invalid_argument(msg.str());
+    }
+    return v;
+}
+
+/// A value NS-3 reads with its unit ("100Mbps", "50p"): an error of the scenario if it cannot
+template <typename T>
+void
+CheckUnit(const std::map<std::string, std::string>& o, const std::string& k)
+{
+    auto it = o.find(k);
+    if (it != o.end())
+    {
+        std::istringstream is(it->second);
+        T value;
+        is >> value;
+        if (is.fail() || std::stod(it->second) <= 0.0)
+        {
+            throw std::invalid_argument("cannot read " + k + "=" + it->second);
+        }
+    }
+}
+
+/// What a radio-model line can say besides its band
+const std::set<std::string> RADIO_OPTIONS{"freq",
+                                          "bw",
+                                          "carriers",
+                                          "maxmod",
+                                          "minmod",
+                                          "txpower",
+                                          "antenna",
+                                          "nf",
+                                          "latency",
+                                          "capacity",
+                                          "duplex"};
+
+/**
+ * A radio from the options of its radio-model line. What they leave out is a
+ * plain value for the band, not the figure of any product.
+ */
+CeragonRadioModel
+MakeRadioModel(const std::string& name, const std::map<std::string, std::string>& o)
+{
+    CeragonRadioModel r; // a microwave radio
+    const std::string band = OptS(o, "band", "");
+    if (band == "E")
+    {
+        r.frequencyMhz = 80000.0;
+        r.bandwidthMhz = 500.0;
+        r.maxModulation = "64QAM";
+        r.txPowerDbm = 15.0;
+        r.antennaDiameterM = 0.3;
+        r.noiseFigureDb = 8.0;
+    }
+    else if (band == "V")
+    {
+        r.frequencyMhz = 60000.0;
+        r.bandwidthMhz = 500.0;
+        r.maxModulation = "16QAM";
+        r.txPowerDbm = 10.0;
+        r.antennaDiameterM = 0.2;
+        r.noiseFigureDb = 9.0;
+    }
+    else if (band != "MW")
+    {
+        throw std::invalid_argument("band=" + band + " must be MW, E or V");
+    }
+    r.name = name;
+    // 1 to 100 GHz: the propagation tables end there
+    r.frequencyMhz = OptNumber(o, "freq", r.frequencyMhz, 1000, 100000);
+    r.bandwidthMhz = OptNumber(o, "bw", r.bandwidthMhz, 1, 10000);
+    r.carriers = static_cast<uint32_t>(OptNumber(o, "carriers", r.carriers, 1, 16));
+    r.txPowerDbm = OptNumber(o, "txpower", r.txPowerDbm, -50, 60);
+    r.antennaDiameterM = OptNumber(o, "antenna", r.antennaDiameterM, 0.01, 10);
+    r.noiseFigureDb = OptNumber(o, "nf", r.noiseFigureDb, 0, 30);
+    r.latencyUs = OptNumber(o, "latency", r.latencyUs, 0, 1000000);
+    r.capacityMbps = OptNumber(o, "capacity", r.capacityMbps, 0, 1000000);
+
+    r.maxModulation = OptS(o, "maxmod", r.maxModulation);
+    const bool mcs = CeragonAcm::FindIndex(CeragonAcm::GetMcsTable(), r.maxModulation) >= 0;
+    const auto& table = mcs ? CeragonAcm::GetMcsTable() : CeragonAcm::GetQamTable();
+    r.minModulation = OptS(o, "minmod", mcs ? "MCS1" : "QPSK");
+    const int floor = CeragonAcm::FindIndex(table, r.minModulation);
+    if (floor < 0 || CeragonAcm::FindIndex(table, r.maxModulation) < floor)
+    {
+        throw std::invalid_argument("minmod=" + r.minModulation + " maxmod=" + r.maxModulation +
+                                    " must be a range of BPSK..4096QAM or of MCS1..MCS12");
+    }
+    const std::string duplex = OptS(o, "duplex", "fdd");
+    if (duplex != "fdd" && duplex != "tdd")
+    {
+        throw std::invalid_argument("duplex=" + duplex + " must be fdd or tdd");
+    }
+    r.tdd = (duplex == "tdd");
+    return r;
+}
+
+/// The delay that 99 % of the packets do not exceed, rounded up to the bins of the histogram
+double
+P99DelayMs(const FlowMonitor::FlowStats& s)
+{
+    const double wanted = std::ceil(0.99 * s.rxPackets);
+    double seen = 0.0;
+    for (uint32_t i = 0; s.rxPackets > 0 && i < s.delayHistogram.GetNBins(); ++i)
+    {
+        seen += s.delayHistogram.GetBinCount(i);
+        if (seen >= wanted)
+        {
+            return std::min(s.delayHistogram.GetBinEnd(i), s.maxDelay.GetSeconds()) * 1e3;
+        }
+    }
+    return 0.0;
+}
+
 std::string
 Esc(const std::string& s)
 {
@@ -95,6 +236,18 @@ Esc(const std::string& s)
         r.push_back(c);
     }
     return r;
+}
+
+/// ["a","b"]
+std::string
+JsonList(const std::vector<std::string>& items)
+{
+    std::string r = "[";
+    for (const auto& item : items)
+    {
+        r += (r.size() > 1 ? ",\"" : "\"") + Esc(item) + "\"";
+    }
+    return r + "]";
 }
 
 CeragonProtectionMode
@@ -145,6 +298,8 @@ CeragonTwinHelper::CeragonTwinHelper()
 {
     m_weather = CreateObject<CeragonWeatherModel>();
     m_helper.SetWeatherModel(m_weather);
+    // Fine enough for a percentile; finer bins cost memory on flows that wait seconds in a queue
+    m_flowHelper.SetMonitorAttribute("DelayBinWidth", DoubleValue(5e-6));
 }
 
 CeragonTwinHelper::~CeragonTwinHelper()
@@ -158,7 +313,9 @@ CeragonTwinHelper::~CeragonTwinHelper()
 std::string
 CeragonTwinHelper::Key(const std::string& a, const std::string& b) const
 {
-    return a + "->" + b;
+    const std::string key = a + "->" + b;
+    auto it = m_aliases.find(key);
+    return (it == m_aliases.end() || m_hops.count(key)) ? key : it->second;
 }
 
 bool
@@ -221,7 +378,47 @@ CeragonTwinHelper::ParseLine(const std::string& line, uint32_t lineNo)
             l.b = t[2];
             l.wired = (kw == "wire");
             l.opts = ParseOpts(t, 3);
+            l.line = lineNo;
+            if (l.wired)
+            {
+                OptNumber(l.opts, "loss", 0, 0, 100);
+                CheckUnit<DataRate>(l.opts, "rateback");
+            }
+            CheckUnit<QueueSize>(l.opts, "queue");
+            CheckUnit<QueueSize>(l.opts, "queueback");
+            if (l.opts.count("queueback") && !l.opts.count("queue"))
+            {
+                return fail("queueback= needs queue=");
+            }
+            if (l.opts.count("queue") && !OptB(l.opts, "qos", true))
+            {
+                return fail("queue= is the room of a class, and qos=0 has no classes");
+            }
             m_linkDefs.push_back(l);
+        }
+        else if (kw == "radio-model" && t.size() >= 3)
+        {
+            const auto o = ParseOpts(t, 2);
+            for (const auto& [k, v] : o)
+            {
+                if (k != "band" && !RADIO_OPTIONS.count(k))
+                {
+                    return fail("radio-model " + t[1] + ": unknown option " + k);
+                }
+            }
+            MakeRadioModel(t[1], o); // says here what is wrong with it
+            if (!m_radioModels.emplace(t[1], o).second)
+            {
+                return fail("radio-model " + t[1] + " is defined twice");
+            }
+        }
+        else if (kw == "route" && t.size() >= 4)
+        {
+            const std::vector<std::string> steps(t.begin() + 2, t.end());
+            if (!m_routeDefs.emplace(t[1], RouteDef{steps, lineNo}).second)
+            {
+                return fail("flow " + t[1] + " has a route already");
+            }
         }
         else if (kw == "rain" && t.size() >= 3 && t[1] == "base")
         {
@@ -247,6 +444,12 @@ CeragonTwinHelper::ParseLine(const std::string& line, uint32_t lineNo)
             f.size = static_cast<uint32_t>(OptD(o, "size", 1400));
             f.start = OptD(o, "start", 1.0);
             f.stop = OptD(o, "stop", -1.0);
+            const std::string spacing = OptS(o, "spacing", "even");
+            if (spacing != "even" && spacing != "random")
+            {
+                return fail("flow " + f.name + ": spacing must be even or random, not " + spacing);
+            }
+            f.random = spacing == "random";
             m_flowDefs.push_back(f);
         }
         else if (kw == "tsn" && t.size() >= 5)
@@ -348,6 +551,7 @@ CeragonTwinHelper::Build()
     {
         modelOf[nd.name] = nd.model;
     }
+    NumberLinks();
     for (const auto& l : m_linkDefs)
     {
         if (!m_nodes.count(l.a) || !m_nodes.count(l.b))
@@ -358,10 +562,9 @@ CeragonTwinHelper::Build()
         NetDeviceContainer devs;
         if (l.wired)
         {
-            PointToPointHelper p2p;
-            p2p.SetDeviceAttribute("DataRate", StringValue(OptS(l.opts, "rate", "10Gbps")));
-            p2p.SetChannelAttribute("Delay", StringValue(OptS(l.opts, "delay", "5us")));
-            devs = p2p.Install(m_nodes[l.a], m_nodes[l.b]);
+            devs = InstallWire(l);
+            AddHop(l, l.a, l.b, devs.Get(0), devs.Get(1));
+            AddHop(l, l.b, l.a, devs.Get(1), devs.Get(0));
         }
         else
         {
@@ -370,6 +573,18 @@ CeragonTwinHelper::Build()
             const std::string both = OptS(l.opts, "model", "");
             cfg.modelA = OptS(l.opts, "modelA", both.empty() ? modelOf[l.a] : both);
             cfg.modelB = OptS(l.opts, "modelB", both.empty() ? modelOf[l.b] : both);
+            try
+            {
+                cfg.radioA = FindRadioModel(cfg.modelA, l.opts);
+                cfg.radioB = FindRadioModel(cfg.modelB, l.opts);
+            }
+            catch (const std::exception& e)
+            {
+                m_errors.push_back("line " + std::to_string(l.line) + ": link " + l.a + " " + l.b +
+                                   ": " + e.what());
+                continue;
+            }
+            NoteUnknownProducts(l, cfg);
             cfg.frequencyMhz = OptD(l.opts, "freq", 0.0);
             cfg.bandwidthMhz = OptD(l.opts, "bw", 0.0);
             cfg.carriers = static_cast<uint32_t>(OptD(l.opts, "carriers", 0));
@@ -400,20 +615,24 @@ CeragonTwinHelper::Build()
             {
                 ch->SetInterferenceDbm(OptD(l.opts, "intf", -200.0));
             }
-            m_devices[Key(l.a, l.b)] = devA;
-            m_devices[Key(l.b, l.a)] = devB;
-            m_radioLinkKeys.push_back(Key(l.a, l.b));
-            m_radioLinkKeys.push_back(Key(l.b, l.a));
+            const std::string ka = AddHop(l, l.a, l.b, devA, devB);
+            const std::string kb = AddHop(l, l.b, l.a, devB, devA);
+            m_devices[ka] = devA;
+            m_devices[kb] = devB;
 
             if (OptB(l.opts, "qos", true))
             {
                 QueueDiscContainer q =
                     m_helper.InstallQos(devs, static_cast<uint32_t>(OptD(l.opts, "strict", 2)));
-                m_qdiscs[Key(l.a, l.b)] = DynamicCast<CeragonQosQueueDisc>(q.Get(0));
-                m_qdiscs[Key(l.b, l.a)] = DynamicCast<CeragonQosQueueDisc>(q.Get(1));
+                m_qdiscs[ka] = DynamicCast<CeragonQosQueueDisc>(q.Get(0));
+                m_qdiscs[kb] = DynamicCast<CeragonQosQueueDisc>(q.Get(1));
+                if (l.opts.count("queue"))
+                {
+                    const std::string size = l.opts.at("queue");
+                    m_qdiscs[ka]->SetQueueSize(QueueSize(size));
+                    m_qdiscs[kb]->SetQueueSize(QueueSize(OptS(l.opts, "queueback", size)));
+                }
             }
-            const std::string ka = Key(l.a, l.b);
-            const std::string kb = Key(l.b, l.a);
             for (const auto& [k, d] : {std::make_pair(ka, devA), std::make_pair(kb, devB)})
             {
                 d->TraceConnectWithoutContext(
@@ -429,6 +648,10 @@ CeragonTwinHelper::Build()
         }
         addr.Assign(devs);
         addr.NewNetwork();
+    }
+    for (auto& [key, hop] : m_hops)
+    {
+        InstallLoss(hop); // after all links, so that it does not move the radios' random numbers
     }
     Ipv4GlobalRoutingHelper::PopulateRoutingTables();
 
@@ -466,13 +689,32 @@ CeragonTwinHelper::Build()
     }
 
     // 5. Traffic flows
+    auto isolated = [this](const std::string& node) {
+        return m_nodes[node]->GetObject<Ipv4>()->GetNInterfaces() < 2; // the loopback alone
+    };
     uint16_t port = 10000;
-    for (auto& f : m_flowDefs)
+    for (size_t i = 0; i < m_flowDefs.size(); ++i)
     {
+        FlowDef& f = m_flowDefs[i];
         if (!m_nodes.count(f.src) || !m_nodes.count(f.dst))
         {
             m_errors.push_back("flow " + f.name + " references unknown node");
             continue;
+        }
+        if (isolated(f.src) || isolated(f.dst))
+        {
+            m_errors.push_back("flow " + f.name + ": node " + (isolated(f.src) ? f.src : f.dst) +
+                               " has no link");
+            continue;
+        }
+        auto route = m_routeDefs.find(f.name);
+        if (route == m_routeDefs.end())
+        {
+            f.address = PrimaryAddress(f.dst);
+        }
+        else if (!PinFlow(i, route->second))
+        {
+            continue; // on another path its numbers would answer another question
         }
         f.port = port++;
         PacketSinkHelper sink("ns3::UdpSocketFactory",
@@ -480,15 +722,42 @@ CeragonTwinHelper::Build()
         ApplicationContainer sinkApp = sink.Install(m_nodes[f.dst]);
         sinkApp.Start(Seconds(0.0));
 
-        OnOffHelper onoff("ns3::UdpSocketFactory",
-                          InetSocketAddress(PrimaryAddress(f.dst), f.port));
-        onoff.SetConstantRate(DataRate(f.rate), f.size);
-        onoff.SetAttribute("Tos", UintegerValue(static_cast<uint8_t>(f.dscp << 2)));
-        ApplicationContainer app = onoff.Install(m_nodes[f.src]);
-        app.Start(Seconds(f.start));
-        if (f.stop > 0.0)
+        const auto tos = static_cast<uint8_t>(f.dscp << 2);
+        if (f.random)
         {
-            app.Stop(Seconds(f.stop));
+            auto socket = Socket::CreateSocket(m_nodes[f.src], UdpSocketFactory::GetTypeId());
+            socket->SetIpTos(tos);
+            socket->Connect(InetSocketAddress(f.address, f.port));
+            auto gap = CreateObject<ExponentialRandomVariable>();
+            gap->SetAttribute("Mean", DoubleValue(f.size * 8.0 / DataRate(f.rate).GetBitRate()));
+            Simulator::Schedule(Seconds(f.start + gap->GetValue()),
+                                &CeragonTwinHelper::SendAtRandom,
+                                this,
+                                i,
+                                socket,
+                                gap);
+        }
+        else
+        {
+            OnOffHelper onoff("ns3::UdpSocketFactory", InetSocketAddress(f.address, f.port));
+            onoff.SetConstantRate(DataRate(f.rate), f.size);
+            onoff.SetAttribute("Tos", UintegerValue(tos));
+            ApplicationContainer app = onoff.Install(m_nodes[f.src]);
+            app.Start(Seconds(f.start));
+            if (f.stop > 0.0)
+            {
+                app.Stop(Seconds(f.stop));
+            }
+        }
+        Simulator::Schedule(Seconds(f.start), &CeragonTwinHelper::NotePath, this, i);
+    }
+    for (const auto& [name, route] : m_routeDefs)
+    {
+        if (std::none_of(m_flowDefs.begin(), m_flowDefs.end(), [&n = name](const FlowDef& f) {
+                return f.name == n;
+            }))
+        {
+            m_errors.push_back("line " + std::to_string(route.line) + ": route: no flow " + name);
         }
     }
 
@@ -503,6 +772,349 @@ CeragonTwinHelper::Build()
     {
         Simulator::Schedule(m_telemetryInterval, &CeragonTwinHelper::Sample, this);
     }
+}
+
+void
+CeragonTwinHelper::NumberLinks()
+{
+    std::map<std::pair<std::string, std::string>, uint32_t> count;
+    for (const bool wired : {false, true})
+    {
+        for (auto& l : m_linkDefs)
+        {
+            if (l.wired == wired)
+            {
+                l.number = ++count[std::minmax(l.a, l.b)];
+            }
+        }
+    }
+}
+
+std::optional<CeragonRadioModel>
+CeragonTwinHelper::FindRadioModel(const std::string& name,
+                                  const std::map<std::string, std::string>& linkOpts) const
+{
+    auto it = m_radioModels.find(name);
+    if (it == m_radioModels.end())
+    {
+        return std::nullopt; // a product
+    }
+    if (OptB(linkOpts, "multiband", false))
+    {
+        throw std::invalid_argument("multiband=1 is for products; give a radio-model two links");
+    }
+    auto opts = linkOpts;
+    opts.insert(it->second.begin(), it->second.end()); // only what the link line does not say
+    return MakeRadioModel(name, opts);
+}
+
+void
+CeragonTwinHelper::NoteUnknownProducts(const LinkDef& l, const CeragonLinkConfig& cfg)
+{
+    for (const auto& [model, radio] :
+         {std::tie(cfg.modelA, cfg.radioA), std::tie(cfg.modelB, cfg.radioB)})
+    {
+        if (!radio && !CeragonPortfolio::Resolve(model))
+        {
+            m_errors.push_back("line " + std::to_string(l.line) + ": link " + l.a + " " + l.b +
+                               ": no product and no radio-model is called '" + model +
+                               "', simulated as a plain 23 GHz radio");
+            return;
+        }
+    }
+}
+
+NetDeviceContainer
+CeragonTwinHelper::InstallWire(const LinkDef& l)
+{
+    PointToPointHelper p2p;
+    p2p.SetDeviceAttribute("DataRate", StringValue(OptS(l.opts, "rate", "10Gbps")));
+    p2p.SetChannelAttribute("Delay", StringValue(OptS(l.opts, "delay", "5us")));
+    if (l.opts.count("queue"))
+    {
+        // One plain FIFO of that size, instead of ns-3's default FqCoDel over a 100 packet FIFO
+        p2p.SetQueue("ns3::DropTailQueue", "MaxSize", StringValue(l.opts.at("queue")));
+        p2p.DisableFlowControl();
+    }
+    NetDeviceContainer devs = p2p.Install(m_nodes[l.a], m_nodes[l.b]);
+    if (l.opts.count("rateback"))
+    {
+        devs.Get(1)->SetAttribute("DataRate", StringValue(l.opts.at("rateback")));
+    }
+    if (l.opts.count("queueback"))
+    {
+        auto queue = DynamicCast<PointToPointNetDevice>(devs.Get(1))->GetQueue();
+        queue->SetAttribute("MaxSize", StringValue(l.opts.at("queueback")));
+    }
+    return devs;
+}
+
+void
+CeragonTwinHelper::InstallLoss(Hop& hop)
+{
+    const double percent = hop.link->wired ? OptD(hop.link->opts, "loss", 0.0) : 0.0;
+    if (percent > 0.0)
+    {
+        Ptr<RateErrorModel> loss = CreateObject<RateErrorModel>();
+        loss->SetUnit(RateErrorModel::ERROR_UNIT_PACKET);
+        loss->SetRate(percent / 100.0);
+        DynamicCast<PointToPointNetDevice>(hop.in)->SetReceiveErrorModel(loss);
+        hop.in->TraceConnectWithoutContext("PhyRxDrop",
+                                           MakeBoundCallback(&CeragonTwinHelper::CountLost, &hop));
+    }
+}
+
+std::string
+CeragonTwinHelper::AddHop(const LinkDef& l,
+                          const std::string& from,
+                          const std::string& to,
+                          Ptr<NetDevice> out,
+                          Ptr<NetDevice> in)
+{
+    const std::string pair = from + "->" + to;
+    const std::string number = std::to_string(l.number);
+    const std::string key = l.number > 1 ? pair + ":" + number : pair;
+    Hop& hop = m_hops[key];
+    hop.step = l.number > 1 ? to + ":" + number : to;
+    hop.to = to;
+    hop.link = &l;
+    hop.out = out;
+    hop.in = in;
+    out->TraceConnectWithoutContext("PhyTxEnd",
+                                    MakeBoundCallback(&CeragonTwinHelper::CountSent, &hop));
+    (l.wired ? m_wireKeys : m_radioLinkKeys).push_back(key);
+
+    m_aliases[pair + ":" + number] = key;
+    const std::string name = OptS(l.opts, "name", "");
+    if (!name.empty() && !m_aliases.emplace(pair + ":" + name, key).second && from == l.a)
+    {
+        m_errors.push_back("line " + std::to_string(l.line) + ": name=" + name +
+                           " is taken already between " + from + " and " + to);
+    }
+    return key;
+}
+
+void
+CeragonTwinHelper::CountSent(Hop* hop, Ptr<const Packet> packet)
+{
+    hop->bytes += packet->GetSize();
+    hop->packets++;
+    hop->last = Simulator::Now();
+}
+
+void
+CeragonTwinHelper::CountLost(Hop* hop, Ptr<const Packet> packet)
+{
+    hop->lost++;
+}
+
+bool
+CeragonTwinHelper::PinFlow(size_t flow, const RouteDef& route)
+{
+    FlowDef& f = m_flowDefs[flow];
+    auto fail = [&](const std::string& msg) {
+        m_errors.push_back("line " + std::to_string(route.line) + ": route " + f.name + ": " + msg);
+        return false;
+    };
+    if (route.steps.front() != f.src)
+    {
+        return fail("it starts at " + route.steps.front() + ", the flow at " + f.src);
+    }
+    std::vector<const Hop*> path;
+    std::set<std::string> seen{f.src};
+    std::string at = f.src;
+    for (size_t i = 1; i < route.steps.size(); ++i)
+    {
+        auto it = m_hops.find(Key(at, route.steps[i]));
+        if (it == m_hops.end())
+        {
+            return fail("no link from " + at + " to " + route.steps[i]);
+        }
+        at = it->second.to;
+        path.push_back(&it->second);
+        if (!seen.insert(at).second)
+        {
+            return fail("it passes " + at + " twice");
+        }
+    }
+    if (at != f.dst)
+    {
+        return fail("it ends at " + at + ", the flow at " + f.dst);
+    }
+
+    // Routes go by destination, so the flow gets an address of its own at its destination,
+    // and every node on the path a route to that address
+    f.address = Ipv4Address(Ipv4Address("172.16.0.1").Get() + static_cast<uint32_t>(flow));
+    m_nodes[f.dst]->GetObject<Ipv4>()->AddAddress(
+        0,
+        Ipv4InterfaceAddress(f.address, Ipv4Mask::GetOnes()));
+    for (const Hop* hop : path)
+    {
+        Ptr<Ipv4> from = hop->out->GetNode()->GetObject<Ipv4>();
+        Ptr<Ipv4> next = hop->in->GetNode()->GetObject<Ipv4>();
+        m_pinned.push_back({from,
+                            static_cast<uint32_t>(from->GetInterfaceForDevice(hop->out)),
+                            f.address,
+                            next->GetAddress(next->GetInterfaceForDevice(hop->in), 0).GetLocal()});
+        AddPinnedStep(m_pinned.back());
+    }
+    return true;
+}
+
+void
+CeragonTwinHelper::AddPinnedStep(const PinnedStep& s)
+{
+    Ipv4StaticRoutingHelper().GetStaticRouting(s.node)->AddHostRouteTo(s.flow, s.next, s.interface);
+}
+
+std::vector<std::string>
+CeragonTwinHelper::PathOf(const FlowDef& f) const
+{
+    auto up = [](Ptr<NetDevice> dev) {
+        auto ipv4 = dev->GetNode()->GetObject<Ipv4>();
+        return ipv4->IsUp(ipv4->GetInterfaceForDevice(dev));
+    };
+    Ipv4Header header;
+    header.SetDestination(f.address);
+    std::vector<std::string> path{f.src};
+    Ptr<Node> at = m_nodes.at(f.src);
+    while (at != m_nodes.at(f.dst))
+    {
+        Socket::SocketErrno error;
+        auto routing = at->GetObject<Ipv4>()->GetRoutingProtocol();
+        auto route = routing->RouteOutput(nullptr, header, nullptr, error);
+        auto hop = std::find_if(m_hops.begin(), m_hops.end(), [&route](const auto& h) {
+            return route && h.second.out == route->GetOutputDevice();
+        });
+        // No route, a link that is down, or a loop: the flow has no way now
+        if (hop == m_hops.end() || !up(hop->second.out) || !up(hop->second.in) ||
+            path.size() > m_nodes.size())
+        {
+            return {};
+        }
+        path.push_back(hop->second.step);
+        at = hop->second.in->GetNode();
+    }
+    return path;
+}
+
+void
+CeragonTwinHelper::NotePath(size_t flow)
+{
+    FlowDef& f = m_flowDefs[flow];
+    auto path = PathOf(f);
+    if (f.paths.empty() || f.paths.back().second != path)
+    {
+        f.paths.emplace_back(Simulator::Now().GetSeconds(), path);
+    }
+}
+
+void
+CeragonTwinHelper::SendAtRandom(size_t flow,
+                                Ptr<Socket> socket,
+                                Ptr<ExponentialRandomVariable> gap)
+{
+    const FlowDef& f = m_flowDefs[flow];
+    if (f.stop > 0.0 && Simulator::Now() >= Seconds(f.stop))
+    {
+        return;
+    }
+    socket->Send(Create<Packet>(f.size));
+    Simulator::Schedule(Seconds(gap->GetValue()),
+                        &CeragonTwinHelper::SendAtRandom,
+                        this,
+                        flow,
+                        socket,
+                        gap);
+}
+
+double
+CeragonTwinHelper::CarriedMbps(const Hop& hop) const
+{
+    // Average from the start of the first flow to the end of the last one, or to the last packet
+    double from = m_simTime;
+    double to = hop.last.GetSeconds();
+    for (const auto& f : m_flowDefs)
+    {
+        if (f.port)
+        {
+            from = std::min(from, f.start);
+            to = std::max(to, f.stop > 0.0 ? std::min(f.stop, m_simTime) : m_simTime);
+        }
+    }
+    return hop.bytes ? hop.bytes * 8.0 / (to - from) / 1e6 : 0.0;
+}
+
+uint64_t
+CeragonTwinHelper::DroppedPackets(const Hop& wire)
+{
+    auto tc = wire.out->GetNode()->GetObject<TrafficControlLayer>();
+    auto qdisc = tc->GetRootQueueDiscOnDevice(wire.out);
+    auto queue = DynamicCast<PointToPointNetDevice>(wire.out)->GetQueue();
+    return queue->GetTotalDroppedPackets() + (qdisc ? qdisc->GetStats().nTotalDroppedPackets : 0);
+}
+
+std::string
+CeragonTwinHelper::HopJson(const std::string& key, double capacityMbps) const
+{
+    const Hop& hop = m_hops.at(key);
+    const double carried = CarriedMbps(hop);
+    const std::string name = OptS(hop.link->opts, "name", "");
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4) << ",\"carried_mbps\":" << carried
+       << ",\"utilisation_pct\":" << (capacityMbps > 0.0 ? 100.0 * carried / capacityMbps : 0.0);
+    if (!name.empty())
+    {
+        os << ",\"name\":\"" << Esc(name) << "\"";
+    }
+    return os.str();
+}
+
+std::string
+CeragonTwinHelper::WiresJson() const
+{
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4) << "[";
+    for (size_t i = 0; i < m_wireKeys.size(); ++i)
+    {
+        const Hop& hop = m_hops.at(m_wireKeys[i]);
+        DataRateValue rate;
+        hop.out->GetAttribute("DataRate", rate);
+        const double mbps = rate.Get().GetBitRate() / 1e6;
+        os << (i ? "," : "") << "{\"link\":\"" << Esc(m_wireKeys[i]) << "\",\"medium\":\""
+           << Esc(OptS(hop.link->opts, "medium", "unknown")) << "\",\"rate_mbps\":" << mbps
+           << HopJson(m_wireKeys[i], mbps) << ",\"tx_packets\":" << hop.packets
+           << ",\"drops\":" << DroppedPackets(hop) << ",\"lost\":" << hop.lost << "}";
+    }
+    os << "]";
+    return os.str();
+}
+
+std::string
+CeragonTwinHelper::RadioModelsJson() const
+{
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(4) << "[";
+    for (auto it = m_radioModels.begin(); it != m_radioModels.end(); ++it)
+    {
+        const auto& [name, opts] = *it;
+        const CeragonRadioModel r = MakeRadioModel(name, opts);
+        std::vector<std::string> assumed;
+        std::copy_if(RADIO_OPTIONS.begin(),
+                     RADIO_OPTIONS.end(),
+                     std::back_inserter(assumed),
+                     [&o = opts](const std::string& k) { return !o.count(k); });
+        os << (it == m_radioModels.begin() ? "" : ",") << "{\"name\":\"" << Esc(name)
+           << "\",\"band\":\"" << opts.at("band") << "\",\"freq\":" << r.frequencyMhz
+           << ",\"bw\":" << r.bandwidthMhz << ",\"carriers\":" << r.carriers << ",\"maxmod\":\""
+           << Esc(r.maxModulation) << "\",\"minmod\":\"" << Esc(r.minModulation)
+           << "\",\"txpower\":" << r.txPowerDbm << ",\"antenna\":" << r.antennaDiameterM
+           << ",\"nf\":" << r.noiseFigureDb << ",\"latency\":" << r.latencyUs << ",\"capacity\":"
+           << r.capacityMbps << ",\"duplex\":\"" << (r.tdd ? "tdd" : "fdd")
+           << "\",\"assumed\":" << JsonList(assumed) << "}";
+    }
+    os << "]";
+    return os.str();
 }
 
 Ipv4Address
@@ -522,7 +1134,7 @@ CeragonTwinHelper::ApplyEvent(const EventDef& e)
         AddTimeline("error", "event " + e.action + ": no radio " + Key(e.a, e.b));
         return;
     }
-    auto peer = GetDevice(e.b, e.a);
+    auto peer = DynamicCast<CeragonRadioChannel>(dev->GetChannel())->GetPeer(dev);
     const std::string& v = e.value;
     const auto nC = dev->GetNCarriers();
     if (e.action == "fail-unit")
@@ -661,6 +1273,14 @@ CeragonTwinHelper::OnLinkState(std::string link, Ptr<CeragonRadioNetDevice> dev,
     else
     {
         ipv4->SetDown(ifc);
+        // That took the routes over this interface away; a pinned flow keeps its way and waits
+        for (const auto& s : m_pinned)
+        {
+            if (s.node == ipv4 && s.interface == static_cast<uint32_t>(ifc))
+            {
+                AddPinnedStep(s);
+            }
+        }
     }
     if (!m_routePending)
     {
@@ -675,6 +1295,14 @@ CeragonTwinHelper::RecomputeRoutes()
     m_routePending = false;
     Ipv4GlobalRoutingHelper::RecomputeRoutingTables();
     AddTimeline("routing", "global routes recomputed");
+    for (size_t i = 0; i < m_flowDefs.size(); ++i)
+    {
+        const FlowDef& f = m_flowDefs[i];
+        if (!f.paths.empty() && (f.stop <= 0.0 || Simulator::Now().GetSeconds() < f.stop))
+        {
+            NotePath(i);
+        }
+    }
 }
 
 void
@@ -738,10 +1366,12 @@ CeragonTwinHelper::GetReportJson()
     for (size_t i = 0; i < m_nodeDefs.size(); ++i)
     {
         const auto& n = m_nodeDefs[i];
-        const auto* spec = CeragonPortfolio::Resolve(n.model);
+        const bool generic = m_radioModels.count(n.model);
+        const auto* spec = generic ? nullptr : CeragonPortfolio::Resolve(n.model);
         os << (i ? "," : "") << "{\"name\":\"" << Esc(n.name) << "\",\"model\":\""
            << Esc(spec ? spec->model : n.model) << "\",\"family\":\""
-           << (spec ? spec->family : "host") << "\",\"x\":" << n.x << ",\"y\":" << n.y << "}";
+           << (spec ? spec->family : (generic ? "radio-model" : "host")) << "\",\"x\":" << n.x
+           << ",\"y\":" << n.y << "}";
     }
     os << "],\"links\":[";
     bool first = true;
@@ -771,10 +1401,15 @@ CeragonTwinHelper::GetReportJson()
             }
             os << "]}";
         }
-        os << ",\"state\":" << dev->GetStatusJson() << "}";
+        os << ",\"state\":" << dev->GetStatusJson()
+           << HopJson(key,
+                      st.samples ? st.sumCap / st.samples / 1e6
+                                 : dev->GetAggregateCapacityBps() / 1e6)
+           << "}";
         first = false;
     }
-    os << "],\"flows\":[";
+    os << "],\"wires\":" << WiresJson() << ",\"radio_models\":" << RadioModelsJson()
+       << ",\"flows\":[";
     std::map<uint16_t, const FlowDef*> byPort;
     for (const auto& f : m_flowDefs)
     {
@@ -807,7 +1442,17 @@ CeragonTwinHelper::GetReportJson()
                << ",\"offered_mbps\":" << DataRate(f.rate).GetBitRate() / 1e6
                << ",\"throughput_mbps\":" << thr << ",\"tx_packets\":" << s.txPackets
                << ",\"rx_packets\":" << s.rxPackets << ",\"loss_pct\":" << loss
-               << ",\"mean_delay_ms\":" << delay << ",\"mean_jitter_ms\":" << jitter << "}";
+               << ",\"mean_delay_ms\":" << delay << ",\"mean_jitter_ms\":" << jitter
+               << ",\"p99_delay_ms\":" << P99DelayMs(s)
+               << ",\"max_delay_ms\":" << s.maxDelay.GetSeconds() * 1e3 << ",\"path\":"
+               << JsonList(f.paths.empty() ? std::vector<std::string>() : f.paths.front().second)
+               << ",\"path_changes\":[";
+            for (size_t i = 1; i < f.paths.size(); ++i)
+            {
+                os << (i > 1 ? "," : "") << "{\"t\":" << f.paths[i].first
+                   << ",\"path\":" << JsonList(f.paths[i].second) << "}";
+            }
+            os << "]}";
             first = false;
         }
     }

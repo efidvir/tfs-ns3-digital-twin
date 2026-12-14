@@ -6,7 +6,7 @@ Demonstration script showing how an external application or NS-3 simulation
 uses the TFS Northbound Adapter to:
 1. Discover the hybrid O-RAN topology (Core, Metro, Ceragon mmWave).
 2. Read real-time telemetry from physical Ceragon hardware (frequency, active MCS, RSSI).
-3. Control the Ceragon hardware dynamically via TFS configuration rules:
+3. With TWIN_ALLOW_CONTROL=1 only: configure the Ceragon hardware via TFS configuration rules:
    - Radio Frequency & ATPC power tuning
    - Adaptive Coding and Modulation (ACM) rain-fade protection floor
    - Dynamic IEEE 802.1Q transport slicing with token-bucket QoS policing.
@@ -17,6 +17,10 @@ import sys
 import time
 
 from tfs_api_client import TfsApiClient
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path += [p for p in (os.path.join(_HERE, "src"), os.path.join(_HERE, "..", "src")) if os.path.isdir(p)]
+from radio_control import RadioControl, allowed  # noqa: E402
 
 
 def main():
@@ -62,39 +66,43 @@ def main():
     print(f"    RF Transmit Power:  {telemetry.get('tx_power_dbm')} dBm ({telemetry.get('tx_power_control')})")
 
     # 5. External Control Actions
+    if not allowed():
+        print("\n[5] No external control: the twin only reads TeraFlowSDN. TWIN_ALLOW_CONTROL=1 allows it.")
+        return
     print(f"\n[5] Executing External Control via TFS Northbound Rules:")
+    control = RadioControl(client)
 
     # Action A: Radio carrier tuning
     print("\n    --> [Action A]: Tuning RF Carrier to Channel 4 (64.80 GHz)...")
-    res_tune = client.set_radio_tuning(
+    res_tune = control.set_radio_tuning(
         device_uuid=ceragon_uuid,
         frequency_mhz=64800.0,
         channel_id=4,
         tx_power_control="auto",
         target_mcs=8,
     )
-    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_tune else 'SIMULATED (Offline)'}")
+    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_tune else 'REFUSED OR UNREACHABLE'}")
 
     # Action B: Hardening ACM floor for rain-fade protection
     print("\n    --> [Action B]: Hardening ACM Modulation Floor (Min MCS 2, QPSK)...")
-    res_acm = client.set_acm_floor(
+    res_acm = control.set_acm_floor(
         device_uuid=ceragon_uuid,
         min_mcs=2,
         min_modulation="QPSK",
         atpc_boost_dbm=3.0,
     )
-    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_acm else 'SIMULATED (Offline)'}")
+    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_acm else 'REFUSED OR UNREACHABLE'}")
 
     # Action C: Dynamic transport slice provisioning
     print("\n    --> [Action C]: Provisioning 5G URLLC Transport Slice 'slice-uran-6g' (VLAN 200, 1000 Mbps)...")
-    res_slice = client.set_slice_qos(
+    res_slice = control.set_slice_qos(
         device_uuid=ceragon_uuid,
         slice_name="slice-uran-6g",
         vlan_id=200,
         bandwidth_mbps=1000,
         priority=7,
     )
-    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_slice else 'SIMULATED (Offline)'}")
+    print(f"        TFS Staging & 2PC Commit Result: {'SUCCESS' if res_slice else 'REFUSED OR UNREACHABLE'}")
 
     print("\n" + "=" * 70)
     print("  Demonstration completed successfully! External applications and NS-3")

@@ -14,5 +14,13 @@ app.kubernetes.io/instance: {{ .Release.Name }}
   value: {{ .Values.twin.ns3Mode | quote }}
 - name: TWIN_SITE_PLAN
   value: /etc/twin/site_plan.json
+{{- if .Values.twin.equipment }}
+- name: TWIN_EQUIPMENT_DIR
+  value: /etc/twin-equipment
+{{- end }}
+{{- if .Values.twin.packetBudget }}
+- name: TWIN_PACKET_BUDGET
+  value: {{ .Values.twin.packetBudget | int64 | quote }}
+{{- end }}
 {{- end -}}
 {{- define "transport-twin.image" -}}{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}{{- end -}}

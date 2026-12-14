@@ -27,7 +27,8 @@ often shows only as a link end: a node with a radio sector, on the node or at
 a link end, is a radio, and links on one are wireless. A link's name counts only
 when neither node shows a radio sector, because link names carry node names: a
 cable to "radio-1" is a cable. RFC 8345 links are directional; a link and its
-reverse become one twin link.
+reverse become one twin link, which keeps the name and the capacity of the
+other one under ``reverse``.
 """
 from __future__ import annotations
 
@@ -144,7 +145,7 @@ def to_twin_topology(doc: Any, network_id: Optional[str] = None) -> Tuple[List[D
         index.setdefault(uid, idx)
 
     links: List[Dict[str, Any]] = []
-    seen = set()
+    kept: Dict[Any, Dict[str, Any]] = {}  # the two ends -> the twin's link between them
     for link in raw_links:
         a_ref, a_tp = _link_end(link, "source")
         b_ref, b_tp = _link_end(link, "destination")
@@ -152,15 +153,18 @@ def to_twin_topology(doc: Any, network_id: Optional[str] = None) -> Tuple[List[D
             continue
         a, b = devices[index[a_ref]]["uuid"], devices[index[b_ref]]["uuid"]
         key = tuple(sorted([(a, str(a_tp)), (b, str(b_tp))]))
-        if key in seen:
-            continue
-        seen.add(key)
         raw_id = link.get("link-id")
         link_id = _plain(raw_id, "link") if raw_id is not None else f"{a}/{a_tp}=={b}/{b_tp}"
+        capacity = _capacity_gbps(link)
+        if key in kept:  # the way back: what it is called, and its own capacity when it has one
+            if kept[key]["src_uuid"] == b:
+                kept[key].setdefault("reverse", {
+                    "uuid": link_id, "name": link_id, "src_endpoint": a_tp, "dst_endpoint": b_tp,
+                    "total_capacity_gbps": capacity, "capacity_source": "rfc8795-te" if capacity is not None else "default"})
+            continue
         wireless = _is_radio_tp(a_tp) or _is_radio_tp(b_tp)
         if not (devices[index[a_ref]]["is_ceragon"] or devices[index[b_ref]]["is_ceragon"]):
             wireless = any(w in link_id.lower() for w in ("wireless", "radio", "mmwave"))
-        capacity = _capacity_gbps(link)
         links.append({
             "index": len(links),
             "uuid": link_id,
@@ -176,4 +180,5 @@ def to_twin_topology(doc: Any, network_id: Optional[str] = None) -> Tuple[List[D
             "delay": "0.5ms" if wireless else "1.5ms",
             "is_wireless": wireless,
         })
+        kept[key] = links[-1]
     return devices, links

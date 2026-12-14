@@ -360,7 +360,7 @@ CeragonPortfolio::Normalize(const std::string& raw)
     {
         s = "EH-" + s.substr(10);
     }
-    // IP20C -> IP-20C, EH8010 -> EH-8010, MHT261 -> MH-T261
+    // IP20C -> IP-20C, EH8010 -> EH-8010
     if (s.size() > 2 && StartsWith(s, "IP") && std::isdigit(static_cast<unsigned char>(s[2])))
     {
         s.insert(2, "-");
@@ -434,7 +434,7 @@ CeragonPortfolio::Resolve(const std::string& raw)
     {
         return &fb[1];
     }
-    if (StartsWith(s, "EH-"))
+    if (StartsWith(s, "EH-") || StartsWith(s, "ETHERHAUL"))
     {
         return &fb[3];
     }

@@ -18,11 +18,42 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <cmath>
+#include <tuple>
 
 namespace ns3
 {
 
 NS_LOG_COMPONENT_DEFINE("CeragonHelper");
+
+namespace
+{
+
+/// Carriers on consecutive channels, or with XPIC H/V co-channel pairs on consecutive channels
+void
+AddCarriers(Ptr<CeragonRadioNetDevice> dev,
+            uint32_t n,
+            bool xpic,
+            double freq,
+            double bw,
+            const std::string& maxMod,
+            const std::string& minMod)
+{
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        if (xpic && n >= 2)
+        {
+            const double f = freq + static_cast<double>(i / 2) * bw;
+            dev->AddCarrier(f, bw, (i % 2) == 1, maxMod, minMod);
+        }
+        else
+        {
+            dev->AddCarrier(freq + static_cast<double>(i) * bw, bw, false, maxMod, minMod);
+        }
+    }
+}
+
+} // namespace
 
 CeragonHelper::CeragonHelper()
     : m_queueSize("100p"),
@@ -98,8 +129,11 @@ CeragonHelper::Install(Ptr<Node> a, Ptr<Node> b, const CeragonLinkConfig& cfg)
     }
 
     NetDeviceContainer devices;
-    const std::pair<Ptr<Node>, std::string> ends[2] = {{a, modelA}, {b, modelB}};
-    for (const auto& [node, model] : ends)
+    const auto& radioB = (cfg.radioB || !cfg.modelB.empty()) ? cfg.radioB : cfg.radioA;
+    const std::tuple<Ptr<Node>, std::string, const std::optional<CeragonRadioModel>&> ends[2] = {
+        {a, modelA, cfg.radioA},
+        {b, modelB, radioB}};
+    for (const auto& [node, model, radio] : ends)
     {
         Ptr<CeragonRadioNetDevice> dev = m_deviceFactory.Create<CeragonRadioNetDevice>();
         dev->SetAddress(Mac48Address::Allocate());
@@ -108,7 +142,14 @@ CeragonHelper::Install(Ptr<Node> a, Ptr<Node> b, const CeragonLinkConfig& cfg)
         queue->SetMaxSize(QueueSize(m_queueSize));
         dev->SetQueue(queue);
         node->AddDevice(dev);
-        ConfigureDevice(dev, cfg);
+        if (radio)
+        {
+            ConfigureRadioModel(dev, *radio, cfg);
+        }
+        else
+        {
+            ConfigureDevice(dev, cfg);
+        }
         dev->Attach(channel);
 
         Ptr<NetDeviceQueueInterface> ndqi = CreateObject<NetDeviceQueueInterface>();
@@ -270,20 +311,44 @@ CeragonHelper::ConfigureDevice(Ptr<CeragonRadioNetDevice> dev, const CeragonLink
             NS_LOG_WARN(spec->model << " does not support XPIC; using adjacent channels");
             xpic = false;
         }
-        for (uint32_t i = 0; i < n; ++i)
-        {
-            if (xpic && n >= 2)
-            {
-                // H/V co-channel pairs on consecutive channels
-                const double f = freq + static_cast<double>(i / 2) * bw;
-                dev->AddCarrier(f, bw, (i % 2) == 1, maxMod, minMod);
-            }
-            else
-            {
-                dev->AddCarrier(freq + static_cast<double>(i) * bw, bw, false, maxMod, minMod);
-            }
-        }
+        AddCarriers(dev, n, xpic, freq, bw, maxMod, minMod);
     }
+    ConfigureFeatures(dev, cfg);
+}
+
+void
+CeragonHelper::ConfigureRadioModel(Ptr<CeragonRadioNetDevice> dev,
+                                   const CeragonRadioModel& radio,
+                                   const CeragonLinkConfig& cfg)
+{
+    dev->SetGenericModel(radio.name);
+    dev->SetUseMcsTable(CeragonAcm::FindIndex(CeragonAcm::GetMcsTable(), radio.maxModulation) >= 0);
+    dev->SetTdd(radio.tdd);
+    dev->SetAntennaGainDbi(
+        CeragonItuPropagation::ParabolicAntennaGainDbi(radio.antennaDiameterM,
+                                                       radio.frequencyMhz / 1000.0));
+    dev->SetNoiseFigureDb(radio.noiseFigureDb);
+    dev->SetTxPowerLimits(radio.txPowerDbm - 30.0, radio.txPowerDbm);
+    dev->SetAttribute("RadioLatency",
+                      TimeValue(NanoSeconds(std::llround(radio.latencyUs * 1000.0))));
+    dev->SetAttribute("CapacityLimit", DoubleValue(radio.capacityMbps * 1e6));
+    dev->ClearCarriers();
+    AddCarriers(dev,
+                radio.carriers,
+                cfg.xpic == 1,
+                radio.frequencyMhz,
+                radio.bandwidthMhz,
+                radio.maxModulation,
+                radio.minModulation);
+    ConfigureFeatures(dev, cfg);
+}
+
+void
+CeragonHelper::ConfigureFeatures(Ptr<CeragonRadioNetDevice> dev, const CeragonLinkConfig& cfg)
+{
+    const CeragonProductSpec* spec = dev->GetSpec();
+    const bool tg = spec && spec->flavor == CeragonApiFlavor::SIKLU_TG;
+    std::string reason;
 
     // ---- features (gated by the portfolio, exactly like the TFS adapter) ----
     if (cfg.protection != CeragonProtectionMode::NONE)

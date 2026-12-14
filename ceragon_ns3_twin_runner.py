@@ -125,22 +125,28 @@ def _flow_spec(t: List[str]) -> Dict[str, Any]:
 def scenario_shape(twin_text: str, sim_time: float) -> Tuple[str, List[Dict[str, Any]]]:
     """
     (signature, flows): the scenario without its flows' names and rates (and without
-    modulation-floor events), and its flows sorted by (src, dst, dscp, rate). Two
+    modulation-floor events), and its flows sorted by (src, dst, dscp, path, rate). Two
     scenarios with the same signature differ only in how much traffic each flow offers.
     """
     canon, flows = [], []
-    for t in _statements(twin_text):
+    statements = _statements(twin_text)
+    routes = {t[1]: " ".join(t[2:]) for t in statements if t[0] == "route" and len(t) > 2}
+    for t in statements:
         if t[0] == "flow" and len(t) >= 5:
             spec = _flow_spec(t)
+            if t[1] in routes:
+                spec["path"] = routes[t[1]]
             flows.append(spec)
-            canon.append(" ".join(["flow", "*", t[2], t[3], "*"] + t[5:]))
+            canon.append(" ".join(["flow", "*", t[2], t[3], "*"] + t[5:] + [spec.get("path", "")]).rstrip())
+        elif t[0] == "route":
+            continue
         elif t[0] == "event" and len(t) >= 5 and t[4] in ("min-mod", "max-mod"):
             continue
         else:
             canon.append(" ".join(t))
     canon.sort()
     canon.append(f"#sim={float(sim_time):g}")
-    flows.sort(key=lambda f: (f["src"], f["dst"], f["dscp"], f["rate_mbps"]))
+    flows.sort(key=lambda f: (f["src"], f["dst"], f["dscp"], f.get("path", ""), f["rate_mbps"]))
     return hashlib.sha256("\n".join(canon).encode("utf-8")).hexdigest(), flows
 
 
@@ -324,8 +330,11 @@ class CeragonNs3TwinRunner:
             Path(topo_file).write_text(twin_text, encoding="utf-8")
             args = [f"--topology={topo_file}", f"--simTime={sim_time}",
                     f"--telemetryInterval={telemetry_interval}", f"--telemetry={csv_file}", f"--seed={seed}"]
-            proc = _subprocess_run([self.binary, *args], capture_output=True, text=True, timeout=timeout,
-                                   stdin=subprocess.DEVNULL, cwd=tmp)
+            try:
+                proc = _subprocess_run([self.binary, *args], capture_output=True, text=True, timeout=timeout,
+                                       stdin=subprocess.DEVNULL, cwd=tmp)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(f"the ns-3 run did not end within {timeout} s") from exc
             report = _extract(proc.stdout, METRICS_START, METRICS_END)
             if report is None:
                 raise RuntimeError(f"ns-3 twin returned no report (rc={proc.returncode}): "

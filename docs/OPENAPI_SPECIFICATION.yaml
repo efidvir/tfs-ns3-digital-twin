@@ -1,66 +1,194 @@
 openapi: 3.1.0
 info:
-  title: Telecom Network Digital Twin (NDT) & DTI REST API
+  title: Transport network digital twin API
   description: >
-    Carrier-grade Digital Twin Interface (DTI) connecting ETSI TeraFlowSDN with NS-3 simulation,
-    cognitive AI agents, and intent orchestrators. Compliant with 3GPP TS 28.561, ITU-T Y.3090,
-    IETF NMRG DTI, TM Forum ODA, and ETSI OpenCAPIF.
-  version: 1.0.0
+    A digital twin of the transport network an ETSI TeraFlowSDN controller holds, from any vendor. It reads
+    the network, simulates it on NS-3 and says what a change would do. It sends TeraFlowSDN nothing but GET.
+    docs/EVALUATION_INTERFACE.md explains the evaluation with examples, docs/EQUIPMENT.md how devices and
+    links are simulated. The server has no sign-in and no TLS of its own.
+  version: 1.1.0
   contact:
     name: Efi Dvir
     email: efid@ceragon.com
 servers:
   - url: http://localhost:9100
-    description: Local Standalone Digital Twin API Server
+    description: The twin on this machine
+
+tags:
+  - name: evaluation
+    description: What would a change do
+  - name: twin
+    description: The twin and its topology
+  - name: ceragon
+    description: The NS-3 module with the Ceragon products
+  - name: older
+    description: Routes with names and shapes of other standards, and the first what-if
 
 paths:
-  /health:
-    get:
-      summary: Service Health & Standards Status
-      responses:
-        '200':
-          description: Service is operational
-
-  /api/v1/capif/service-apis:
-    get:
-      summary: 3GPP TS 29.222 / OpenCAPIF Service API Discovery
-      description: Returns the standardized CAPIF service descriptor for catalog registration.
-      responses:
-        '200':
-          description: CAPIF Service API Descriptor
-
-  /api/v1/dti/instances:
-    get:
-      summary: 3GPP TS 28.561 Query Active NDTI Instances
-      responses:
-        '200':
-          description: List of active Network Digital Twin Instances
+  /api/v1/twin/evaluate:
     post:
-      summary: 3GPP TS 28.561 Create and Initialize NDTI Instance
+      tags: [evaluation]
+      summary: Evaluate candidates, each a list of changes to the present network
+      description: >
+        Every candidate runs on NS-3 under the same conditions. The answer has the services, the links and the
+        objectives of each, what was assumed, and a ranking. Nothing is applied. A candidate that does not fit
+        the network fails alone.
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              properties:
-                instance_id:
-                  type: string
-                  example: ndti-ceragon-01
-                name:
-                  type: string
-                  example: Ceragon-6G-Transport-Twin
-                scope:
-                  type: string
-                  example: transport-oran-backhaul
+            schema: {$ref: '#/components/schemas/EvaluationRequest'}
+            example:
+              objectives: [{service: cam-1, metric: throughput_mbps, op: ge, value: 150}]
+              conditions: {rain_mmh: 20}
+              candidates:
+                - {id: as-is}
+                - {id: fibre-cut, changes: [{op: fail-link, link: pe-west|p-north}]}
       responses:
-        '201':
-          description: NDTI successfully created and initialized
+        '200':
+          description: Simulated, at least one candidate
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Evaluation'}
+        '400':
+          description: The request or the site plan is badly written
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/RequestError'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+        '409': {$ref: '#/components/responses/NotSynchronised'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/twin/preflight:
+    post:
+      tags: [evaluation]
+      summary: Can the network carry one more slice
+      description: >
+        Two NS-3 runs, before and after the slice, under the site plan's design rain, and a verdict. Also at its
+        first addresses, /api/v1/dti/ceragon/preflight and /api/v1/digital-twin/ceragon/preflight.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PreflightRequest'}
+      responses:
+        '200':
+          description: The verdict and what it rests on
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Preflight'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/dti/ceragon/preflight:
+    post:
+      tags: [evaluation]
+      summary: The same as /api/v1/twin/preflight, at its first address
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/PreflightRequest'}
+      responses:
+        '200':
+          description: The verdict and what it rests on
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Preflight'}
+        '400': {$ref: '#/components/responses/BadRequest'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/twin/equipment:
+    get:
+      tags: [evaluation]
+      summary: How every device, link and service of the present network is simulated
+      parameters:
+        - {name: instance_id, in: query, required: false, schema: {type: string}}
+      responses:
+        '200':
+          description: Kinds, media, profiles, values, where each comes from, and what was assumed
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Equipment'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+        '409': {$ref: '#/components/responses/NotSynchronised'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/twin/module:
+    get:
+      tags: [evaluation]
+      summary: The twin's card
+      description: Purpose, inputs, outputs, run time, time scale, what the answers rest on, and how to compose it with other twins.
+      responses:
+        '200':
+          description: The card
+          content:
+            application/json:
+              schema: {type: object}
+
+  /healthz:
+    get:
+      tags: [twin]
+      summary: State of the twin, its last sync and its last error
+      responses:
+        '200':
+          description: The server runs. Whether the twin has a topology is in twin_state
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: {type: string, const: ok}
+                  twin_state: {type: string, examples: [SYNCHRONIZED, INITIALIZING, absent]}
+                  topology_source: {type: [string, 'null'], enum: [rfc8345, tfs-api, descriptors, null]}
+                  last_sync_timestamp: {type: [number, 'null']}
+                  last_sync_error: {type: [string, 'null']}
+
+  /health:
+    get:
+      tags: [twin]
+      summary: Service name and active twin instances
+      responses:
+        '200': {description: The server runs}
 
   /api/v1/dti/sync:
     post:
-      summary: Layer 1 State Synchronization (ITU-T Y.3090)
-      description: Reconciles twin shadow state with physical Ceragon hardware via TFS.
+      tags: [twin]
+      summary: Read the topology from TeraFlowSDN
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                instance_id: {type: string}
+      responses:
+        '200': {description: The topology was read}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+        '502':
+          description: TeraFlowSDN does not answer. The twin keeps the topology it had
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error: {type: string}
+                  state: {type: string}
+                  topology_source: {type: [string, 'null']}
+                  last_sync_timestamp: {type: [number, 'null']}
+
+  /api/v1/dti/instances:
+    get:
+      tags: [twin]
+      summary: The twin instances (named after 3GPP TS 28.561)
+      responses:
+        '200': {description: The instances with their state and the size of their topology}
+    post:
+      tags: [twin]
+      summary: Create a twin instance and read its topology
       requestBody:
         required: true
         content:
@@ -68,67 +196,100 @@ paths:
             schema:
               type: object
               properties:
-                instance_id:
-                  type: string
-                  example: ndti-ceragon-01
+                instance_id: {type: string}
+                name: {type: string}
+                scope: {type: string}
+      responses:
+        '201': {description: 'Created, with a topology'}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/dti/ceragon/engine:
+    get:
+      tags: [ceragon]
+      summary: Where NS-3 runs
       responses:
         '200':
-          description: Synchronization complete
+          description: The mode and the engine
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mode: {type: string, enum: [local, ssh, replay]}
+                  engine: {type: string}
+
+  /api/v1/dti/ceragon/portfolio:
+    get:
+      tags: [ceragon]
+      summary: The products the NS-3 module knows
+      responses:
+        '200': {description: Models with their nominal values}
+        '502': {$ref: '#/components/responses/Upstream'}
+
+  /api/v1/dti/ceragon/topology:
+    get:
+      tags: [ceragon]
+      summary: The bundled demo network as a scenario file
+      responses:
+        '200': {description: 'The scenario text, as {"topology": "..."}'}
+
+  /api/v1/dti/ceragon/run:
+    post:
+      tags: [ceragon]
+      summary: Run a scenario on NS-3
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                twin_text: {type: string, description: 'A scenario (.twin). Without it the bundled demo network runs'}
+                sim_time: {type: number, default: 6}
+                rain: {description: For the bundled network}
+                flows: {type: array}
+                events: {type: array}
+                auto_flows: {type: integer, default: 2}
+      responses:
+        '200': {description: 'The report of NS-3. "errors" lists what it did not take, and products it does not know'}
+        '502': {$ref: '#/components/responses/Upstream'}
 
   /api/v1/dti/scenarios:
     post:
-      summary: Layer 2 IETF NMRG DTI What-If Scenario Evaluation
-      description: Ingests perturbations and executes co-simulation in NS-3 / analytical physics engine.
+      tags: [older]
+      summary: The first what-if, about one device
+      description: >
+        The numbers come from formulas and fixed values, not from an NS-3 run. For a question about your network
+        use /api/v1/twin/evaluate. /what-if is the same route under a short name.
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              properties:
-                instance_id:
-                  type: string
-                scenario_id:
-                  type: string
-                engine:
-                  type: string
-                  enum: [ns3-itur-p838, hybrid-ns3-analytical]
-                perturbations:
-                  type: array
-                  items:
-                    type: object
-                    properties:
-                      device_uuid:
-                        type: string
-                      type:
-                        type: string
-                        enum: [traffic_surge, link_failure, energy_saving_sleep, slice_admission, channel_degradation, rain_fade]
-                      # Domain-specific parameters
-                      burst_factor:
-                        type: number
-                        description: Multiplier for traffic surges (e.g. 3.5x)
-                      failed_link_id:
-                        type: string
-                        description: Link identifier for simulated fiber cut / link failure
-                      sleep_carrier_ghz:
-                        type: number
-                        description: Carrier frequency to put into off-peak energy sleep
-                      slice_profile:
-                        type: string
-                        enum: [URLLC_CRITICAL, EMBB_PREMIUM, MIOT_STANDARD]
-                      rain_rate_mm_hr:
-                        type: number
-                        description: Physical layer ITU-R P.838 rain rate in mm/hr
-                      link_distance_km:
-                        type: number
+            schema: {$ref: '#/components/schemas/ScenarioRequest'}
       responses:
-        '200':
-          description: Scenario prediction results, SLA breach status, and recommended mitigation
+        '200': {description: 'Predicted impacts, marked "insight": "simulated", with their basis'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+
+  /what-if:
+    post:
+      tags: [older]
+      summary: The same as /api/v1/dti/scenarios
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/ScenarioRequest'}
+      responses:
+        '200': {description: 'Predicted impacts, marked "insight": "simulated", with their basis'}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
 
   /api/v1/dti/validate-and-commit:
     post:
-      summary: Layer 3 Closed-Loop Safety Validation & TFS 2PC Actuation
-      description: Pre-flight checks mitigation against RF boundaries, then commits via TFS 2-phase commit.
+      tags: [older]
+      summary: Check that the values of a mitigation are in range
+      description: >
+        Applies nothing: the twin only reads TeraFlowSDN, and the domain's orchestrator applies a change. Only with
+        TWIN_ALLOW_CONTROL=1 are the actions the Ceragon driver has a rule for sent to TeraFlowSDN.
       requestBody:
         required: true
         content:
@@ -136,21 +297,49 @@ paths:
             schema:
               type: object
               properties:
-                instance_id:
-                  type: string
-                device_uuid:
-                  type: string
+                instance_id: {type: string}
+                device_uuid: {type: string}
                 actions:
                   type: array
                   items:
                     type: object
+                    properties:
+                      type: {type: string, examples: [ACM_FLOOR_HARDENING, CARRIER_FREQUENCY_RETUNE, DYNAMIC_QOS_SLICING]}
+                      min_mcs: {type: integer, minimum: 0, maximum: 12}
+                      target_ghz: {type: number, minimum: 57, maximum: 71}
+                      rate_mbps: {type: number}
       responses:
         '200':
-          description: Validation and commit results
+          description: The result of the check
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [VALIDATED, VALIDATION_FAILED, APPLIED_AND_VERIFIED, NOT_APPLIED]
+                    description: The last two only with TWIN_ALLOW_CONTROL=1
+                  safety_check: {type: boolean}
+                  validation_notes: {type: array, items: {type: string}}
+                  notes: {type: array, items: {type: string}, description: 'The same, when the check failed'}
+                  applied_to_physical: {type: boolean}
+                  applied_by: {type: string}
+                  dispatch_results: {type: array, items: {type: object}}
+                  tfs_2pc_transaction_committed: {type: boolean}
+        '404': {$ref: '#/components/responses/NoSuchInstance'}
+
+  /api/v1/tmf/tmf639/resource:
+    get:
+      tags: [older]
+      summary: The devices as TMF639 resources, with the vendor and model TeraFlowSDN's inventory has
+      responses:
+        '200': {description: A list of PhysicalResource; empty before the first sync}
 
   /api/v1/tmf/tmf921/intent:
     post:
-      summary: Layer 4 TM Forum TMF921 Intent Management Ingestion
+      tags: [older]
+      summary: Acknowledge and store a TMF921 intent. Nothing acts on it
       requestBody:
         required: true
         content:
@@ -158,17 +347,433 @@ paths:
             schema:
               type: object
               properties:
-                name:
-                  type: string
-                intentSpecification:
-                  type: object
+                name: {type: string}
+                intentSpecification: {type: object}
       responses:
-        '201':
-          description: Intent acknowledged and registered
+        '201': {description: Acknowledged}
 
-  /api/v1/tmf/tmf639/resource:
+  /api/v1/capif/service-apis:
     get:
-      summary: Layer 4 TM Forum TMF639 Resource Inventory Exposure
+      tags: [older]
+      summary: A description of this API in the shape of 3GPP TS 29.222 (CAPIF)
       responses:
-        '200':
-          description: Standardized PhysicalResource array projection
+        '200': {description: The description. Sign-in and TLS are the gateway's}
+
+components:
+  responses:
+    BadRequest:
+      description: The request is badly written, or names a device that is not there
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NoSuchInstance:
+      description: No such twin instance
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    NotSynchronised:
+      description: The twin has no topology yet
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Upstream:
+      description: TeraFlowSDN's API or NS-3 does not answer
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    RequestError:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        field: {type: string, examples: ['candidates[1].changes[0].rate_mbps'], description: Missing when the site plan is to blame}
+
+    EvaluationRequest:
+      type: object
+      additionalProperties: false
+      required: [candidates]
+      properties:
+        candidates:
+          type: array
+          minItems: 1
+          maxItems: 10
+          description: TWIN_MAX_CANDIDATES changes the limit
+          items:
+            type: object
+            additionalProperties: false
+            required: [id]
+            properties:
+              id: {type: string}
+              changes:
+                type: array
+                description: In their order. None is the network as it is
+                items: {$ref: '#/components/schemas/Change'}
+        objectives:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [service, metric, value]
+            properties:
+              service: {type: string}
+              metric: {$ref: '#/components/schemas/Metric'}
+              op: {type: string, enum: [ge, le, gt, lt, '>=', '<=', '>', '<'], description: 'ge for throughput_mbps and le for the rest when left out'}
+              value: {type: number, minimum: 0}
+        conditions:
+          type: object
+          additionalProperties: false
+          description: What is left out comes from the site plan
+          properties:
+            rain_mmh: {type: number, minimum: 0, maximum: 300}
+            rain_window_s:
+              type: array
+              items: {type: number, minimum: 0}
+              minItems: 2
+              maxItems: 2
+              description: '[from, to], within sim_time_s. Left out, the site plan''s, moved to the same part of sim_time_s'
+            sim_time_s: {type: number, minimum: 1, maximum: 60}
+        request_id: {type: string}
+        plan: {type: object, description: Keys of the site plan that replace those of the twin's own (docs/EQUIPMENT.md)}
+        with_scenario: {type: boolean, description: Return the NS-3 scenario of every candidate}
+        sync: {type: boolean, description: Read the topology from TeraFlowSDN first}
+        instance_id: {type: string}
+
+    Metric: {type: string, enum: [throughput_mbps, mean_delay_ms, p99_delay_ms, loss_pct]}
+
+    Path:
+      type: array
+      minItems: 2
+      description: The devices from one end of the service to the other. A step may name the link it takes
+      items:
+        oneOf:
+          - {type: string}
+          - {type: object, additionalProperties: false, required: [node], properties: {node: {type: string}, link: {type: string}}}
+
+    Change:
+      description: Devices and services go by name or uuid, links by name or by their two ends, "a|b"
+      oneOf:
+        - title: add-service
+          type: object
+          additionalProperties: false
+          required: [op, service, src, dst, rate_mbps]
+          properties:
+            op: {const: add-service}
+            service: {type: string}
+            src: {type: string}
+            dst: {type: string}
+            rate_mbps: {type: number, minimum: 0.001}
+            dscp: {type: integer, minimum: 0, maximum: 63, default: 34}
+            path: {$ref: '#/components/schemas/Path'}
+        - title: remove-service
+          type: object
+          additionalProperties: false
+          required: [op, service]
+          properties:
+            op: {const: remove-service}
+            service: {type: string}
+        - title: resize-service
+          type: object
+          additionalProperties: false
+          required: [op, service, rate_mbps]
+          properties:
+            op: {const: resize-service}
+            service: {type: string}
+            rate_mbps: {type: number, minimum: 0.001}
+            dscp: {type: integer, minimum: 0, maximum: 63, description: Its class in the queues of radio links}
+        - title: move-service
+          type: object
+          additionalProperties: false
+          required: [op, service, path]
+          properties:
+            op: {const: move-service}
+            service: {type: string}
+            path: {$ref: '#/components/schemas/Path'}
+        - title: set-link
+          type: object
+          additionalProperties: false
+          required: [op, link]
+          minProperties: 3
+          properties:
+            op: {const: set-link}
+            link: {type: string}
+            rate_mbps: {type: number, minimum: 0.001, description: 'From the first end named to the second; alone it sets both directions of a link that was as fast both ways. Of a radio link the capacity in clear weather'}
+            rate_back_mbps: {type: number, minimum: 0.001, description: From the second end named to the first}
+            min_modulation: {type: string, description: 'BPSK to 4096QAM, or MCS1 to MCS12; below it a radio link is down'}
+            state: {type: string, enum: [up, down]}
+        - title: fail-link
+          type: object
+          additionalProperties: false
+          required: [op, link]
+          properties:
+            op: {const: fail-link}
+            link: {type: string}
+        - title: fail-node
+          type: object
+          additionalProperties: false
+          required: [op, node]
+          properties:
+            op: {const: fail-node}
+            node: {type: string}
+
+    Assumption:
+      type: object
+      description: What nobody said, so the twin took a value
+      properties:
+        assumed: {type: string}
+        about: {type: array, items: {type: string}, description: 'The devices, links or services'}
+        set: {type: string, description: Where to say it}
+
+    Evaluation:
+      type: object
+      properties:
+        request_id: {type: [string, 'null']}
+        insight: {type: string, const: simulated}
+        basis:
+          type: object
+          properties:
+            twin_synced_at: {type: [number, 'null']}
+            topology_source: {type: [string, 'null'], enum: [rfc8345, tfs-api, descriptors, null]}
+            services_read_at: {type: number}
+            engine: {type: [string, 'null']}
+            runs: {type: integer, description: NS-3 runs; equal candidates share one}
+        conditions:
+          type: object
+          properties:
+            rain_mmh: {type: number}
+            rain_window_s: {type: array, items: {type: number}}
+            sim_time_s: {type: number, description: As planned; simulation has what was run}
+            rain_from: {type: string, enum: [request, site plan]}
+        simulation: {$ref: '#/components/schemas/Simulation'}
+        assumptions: {type: array, items: {$ref: '#/components/schemas/Assumption'}}
+        notes: {type: array, items: {type: string}}
+        services_not_simulated:
+          type: array
+          description: Active services that are no traffic here - no committed bandwidth, both ends at one device, an end outside the topology
+          items: {type: object, properties: {service: {type: string}, reason: {type: string}}}
+        candidates: {type: array, items: {$ref: '#/components/schemas/CandidateResult'}}
+        ranking:
+          type: array
+          description: The best first. Fewest objectives missed, services short, links overloaded; widest margin, lowest load, in whole percent; fewest changes
+          items:
+            type: object
+            properties:
+              rank: {type: integer}
+              id: {type: string}
+              objectives_missed: {type: integer}
+              services_short: {type: array, items: {type: string}}
+              links_overloaded: {type: array, items: {type: string}}
+              worst_margin_pct: {type: [number, 'null']}
+              highest_load_pct: {type: number}
+              changes: {type: integer}
+
+    Simulation:
+      type: object
+      properties:
+        sim_time_s: {type: number}
+        traffic_s: {type: number}
+        shortened: {type: boolean}
+        packet_budget: {type: integer}
+        why: {type: string, description: When shortened}
+        packets_over_links: {type: integer, description: 'In the pre-flight; an evaluation has it per candidate'}
+        run_time_s: {type: number, description: The same}
+
+    CandidateResult:
+      type: object
+      required: [id, status]
+      properties:
+        id: {type: string}
+        status: {type: string, enum: [simulated, failed]}
+        error: {type: string}
+        field: {type: string}
+        changes: {type: array, items: {$ref: '#/components/schemas/Change'}}
+        services: {type: array, items: {$ref: '#/components/schemas/ServiceResult'}}
+        links: {type: array, items: {$ref: '#/components/schemas/LinkResult'}}
+        objectives:
+          type: array
+          items:
+            type: object
+            properties:
+              service: {type: string}
+              metric: {$ref: '#/components/schemas/Metric'}
+              op: {type: string, enum: [ge, le, gt, lt]}
+              target: {type: number}
+              value: {type: [number, 'null']}
+              margin: {type: [number, 'null'], description: In the unit of the metric; positive is good}
+              verdict: {type: string, enum: [met, missed]}
+              why: {type: string}
+        run:
+          type: object
+          properties:
+            packets_over_links: {type: integer}
+            run_time_s: {type: number}
+        assumptions: {type: array, description: What only this candidate assumes, items: {$ref: '#/components/schemas/Assumption'}}
+        scenario: {type: string, description: With with_scenario}
+
+    ServiceResult:
+      type: object
+      properties:
+        service: {type: string}
+        path: {type: array, items: {type: string}}
+        links: {type: array, items: {type: string}}
+        path_from: {type: string, enum: [TeraFlowSDN, request, assumed]}
+        rate_mbps: {type: number}
+        throughput_mbps: {type: number, description: Payload}
+        mean_delay_ms: {type: [number, 'null'], description: One way}
+        p99_delay_ms: {type: [number, 'null']}
+        loss_pct: {type: number}
+        packets: {type: integer}
+        state: {type: string, enum: [up, down]}
+        why: {type: string, description: When down}
+
+    LinkResult:
+      type: object
+      description: One direction of a link. The load has the headers in it
+      properties:
+        link: {type: string}
+        from: {type: string}
+        to: {type: string}
+        medium: {$ref: '#/components/schemas/Medium'}
+        state: {type: string, enum: [up, down]}
+        rate_mbps: {type: [number, 'null'], description: Of a radio link the average over the run}
+        offered_mbps: {type: number}
+        carried_mbps: {type: number, description: Of a shared medium the part of this end}
+        load_pct: {type: number, description: 'Of a shared medium the load of all its ends, or of this one when its own rate is lower and fuller'}
+        drops: {type: integer}
+        overloaded: {type: boolean}
+        lowest_rate_mbps: {type: [number, 'null'], description: Radio links only}
+        lowest_modulation: {type: [string, 'null'], description: Radio links only}
+        availability_pct: {type: number, description: Radio links only}
+
+    Medium: {type: string, enum: [fibre, copper, coax, pon, microwave, millimetre-wave, satellite, virtual, unknown]}
+
+    Equipment:
+      type: object
+      properties:
+        basis: {type: object}
+        devices:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              kind: {type: string, enum: [site, router, switch, radio, optical, olt, ont, firewall, controller, other]}
+              tfs_type: {type: [string, 'null']}
+              drivers: {type: array, items: {type: string}}
+              vendor: {type: [string, 'null']}
+              model: {type: [string, 'null']}
+              profile: {type: [string, 'null'], description: The profile of an equipment file}
+              forwarding_us: {type: number}
+              buffer_ms: {type: number}
+              from: {type: object, description: Where each value comes from}
+        links:
+          type: array
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              a: {type: string}
+              b: {type: string}
+              medium: {$ref: '#/components/schemas/Medium'}
+              simulated_as: {type: string}
+              state: {type: string, enum: [up, down]}
+              profile: {type: [string, 'null']}
+              length_m: {type: number}
+              rate_mbps: {type: number}
+              rate_back_mbps: {type: number}
+              delay_us: {type: number}
+              loss_pct: {type: number}
+              shared: {type: boolean, description: 'PON and coax: one medium for all ends'}
+              grant_delay_us: {type: number, description: The wait for a turn to send towards the network}
+              radio: {type: object, description: 'Band, frequency, channel and so on of a radio link; product_b when the radio at b is another product'}
+              from: {type: object}
+        services: {type: array, items: {type: object}, description: 'With rate_mbps, dscp, path and where each comes from'}
+        services_not_simulated: {type: array, items: {type: object}}
+        assumptions: {type: array, items: {$ref: '#/components/schemas/Assumption'}}
+        notes: {type: array, items: {type: string}}
+
+    PreflightRequest:
+      type: object
+      required: [candidate]
+      properties:
+        instance_id: {type: string}
+        candidate:
+          type: object
+          required: [src, dst, bandwidth_mbps]
+          properties:
+            slice_id: {type: string}
+            src: {type: string}
+            dst: {type: string}
+            bandwidth_mbps: {type: number, exclusiveMinimum: 0}
+            max_latency_ms: {type: number}
+            max_loss_pct: {type: number}
+            dscp: {type: integer, minimum: 0, maximum: 63, default: 34}
+            acm_floor: {type: string, examples: [MCS4, 16QAM]}
+        plan: {type: object, description: Keys of the site plan that replace those of the twin's own}
+        exclude: {type: array, items: {type: string}, description: Existing services to leave out}
+        overrides: {type: object, description: 'Existing services with another rate: {"cam-1": {"bandwidth_mbps": 20}}'}
+        sync: {type: boolean}
+
+    Preflight:
+      type: object
+      properties:
+        insight: {type: string, const: simulated}
+        verdict: {type: string, enum: [pass, fail]}
+        summary: {type: string}
+        checks:
+          type: array
+          items:
+            type: object
+            properties:
+              id: {type: string, examples: [bandwidth, latency, loss, acm_floor, 'existing:cam-1']}
+              label: {type: string}
+              ok: {type: boolean}
+              target: {type: string}
+              value: {type: string}
+        lowest_modulation: {type: [string, 'null']}
+        candidate: {type: object}
+        plan: {type: object}
+        network:
+          type: object
+          description: 'Nodes, radio hops, the path of the slice, existing_services and ignored_services'
+          properties:
+            services_unknown:
+              type: string
+              description: >
+                Only for a network of sites and Ceragon radios, and only when TeraFlowSDN did not give its services. The slice was then
+                simulated alone, so a pass says nothing about the services that are there. For any other network the answer is 502
+        scenarios: {type: object, description: 'before and after: the scenario, the report of NS-3, the radio hops'}
+        engine: {type: object}
+        simulation: {$ref: '#/components/schemas/Simulation'}
+        assumptions: {type: array, description: 'This, notes and simulation are missing for a network of sites and Ceragon radios', items: {$ref: '#/components/schemas/Assumption'}}
+        notes: {type: array, items: {type: string}}
+
+    ScenarioRequest:
+      type: object
+      properties:
+        instance_id: {type: string}
+        scenario_id: {type: string}
+        perturbations:
+          type: array
+          items:
+            type: object
+            properties:
+              device_uuid: {type: string}
+              type: {type: string, enum: [traffic_surge, link_failure, energy_saving_sleep, slice_admission, channel_degradation, rain_fade, los_blockage, beam_mispointing]}
+              traffic_multiplier: {type: number, default: 3, description: traffic_surge}
+              link_uuid: {type: string, description: link_failure}
+              backup_path: {type: array, items: {type: string}, description: link_failure}
+              sectors: {type: array, items: {type: string}, description: energy_saving_sleep}
+              slice_id: {type: string, description: slice_admission}
+              bandwidth_mbps: {type: number, default: 400, description: slice_admission}
+              max_latency_ms: {type: number, default: 1.5, description: slice_admission}
+              rain_rate_mm_hr: {type: number, default: 45, description: rain_fade}
+              link_distance_km: {type: number, default: 0.8, description: rain_fade}
+              obstacle_attenuation_db: {type: number, default: 22.5, description: los_blockage}
+              mispointing_loss_db: {type: number, default: 14.2, description: beam_mispointing}

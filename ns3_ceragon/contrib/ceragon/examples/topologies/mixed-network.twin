@@ -1,0 +1,53 @@
+# ---------------------------------------------------------------------------
+# A transport network with equipment of several vendors: IP routers on fibre,
+# a microwave hop of another vendor (radio-model), one of our E-band radios,
+# a passive optical network and a coax access line.
+# Services between the same two ends take different paths (route), one of them
+# over the second of two parallel fibres.
+# Run:
+#   ./ns3 run "ceragon-twin-from-file --topology=contrib/ceragon/examples/topologies/mixed-network.twin --simTime=8"
+# ---------------------------------------------------------------------------
+
+# a radio that is not in the portfolio, by its parameters (an example, no real product)
+radio-model partner-18g band=MW freq=18000 bw=56 carriers=2 maxmod=2048QAM minmod=QPSK txpower=22 antenna=0.6 nf=6 latency=60 capacity=800
+
+# name     model    x(m)    y(m)
+node dc     host     -100      0
+node pe-1   host        0      0
+node mast-1 host       20      0
+node mast-2 host     7000   2000
+node pe-2   host    10000      0
+node olt    host    10010      0
+node split  host    13000      0
+node cell-1 host    14000      0
+node shop-1 host    13500    500
+node cab-1  host    10100      0
+
+# fibre: 4.9 us per km; one queue in front of every router port
+wire dc   pe-1 rate=10Gbps queue=2000p medium=fibre
+wire pe-1 pe-2 rate=10Gbps delay=69us  queue=2000p medium=fibre name=short
+wire pe-1 pe-2 rate=1Gbps  delay=294us queue=500p  medium=fibre name=long
+# the way round, over radio hops of two vendors
+wire pe-1 mast-1 rate=1Gbps medium=copper
+link mast-1 mast-2 model=partner-18g
+link mast-2 pe-2   model=IP-50E
+# PON: both ends share the rates up to the splitter, which are smaller towards the network
+wire pe-2  olt    rate=10Gbps queue=2000p medium=fibre
+wire olt   split  rate=2500Mbps rateback=1250Mbps delay=15us queue=500p medium=pon
+wire split cell-1 rate=2500Mbps delay=5us medium=pon
+wire split shop-1 rate=2500Mbps delay=3us medium=pon
+# coax: slow towards the network, and it loses a packet now and then
+wire pe-2 cab-1 rate=1000Mbps rateback=50Mbps delay=40us queue=100p loss=0.1 medium=coax
+
+flow video  dc     cell-1 300Mbps dscp=34 start=0.5 stop=7.5
+flow data   dc     cell-1 200Mbps dscp=0  start=0.5 stop=7.5
+flow timing dc     cell-1 10Mbps  dscp=46 start=0.5 stop=7.5 size=200
+flow till   shop-1 dc     20Mbps  dscp=0  start=0.5 stop=7.5
+flow camera cab-1  dc     60Mbps  dscp=0  start=0.5 stop=7.5
+
+route video  dc pe-1 pe-2 olt split cell-1
+route data   dc pe-1 mast-1 mast-2 pe-2 olt split cell-1
+route timing dc pe-1 pe-2:long olt split cell-1
+
+# a storm over the radio hops
+rain 2 4 80

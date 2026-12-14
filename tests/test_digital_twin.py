@@ -14,7 +14,7 @@ from src.tfs_digital_twin_api import NetworkDigitalTwinInstance, NDTIState
 class TestTelecomDigitalTwin(unittest.TestCase):
     def setUp(self):
         desc_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data", "6g_transport_tfs_descriptors.json"))
-        self.tfs_client = TfsApiClient(rest_url="http://localhost:8088", descriptor_fallback_path=desc_path)
+        self.tfs_client = TfsApiClient(rest_url="http://127.0.0.1:9", timeout=1, descriptor_fallback_path=desc_path)  # no controller
         self.ndti = NetworkDigitalTwinInstance(
             instance_id="test-ndti-01",
             name="Test-Universal-Transport-Twin",
@@ -139,7 +139,8 @@ class TestTelecomDigitalTwin(unittest.TestCase):
         }
         val_res = self.ndti.validate_and_close_loop(valid_plan)
         self.assertTrue(val_res["safety_check"])
-        self.assertEqual(val_res["status"], "APPLIED_AND_VERIFIED")
+        self.assertEqual(val_res["status"], "VALIDATED")                # the twin only reads; tests/test_read_only.py
+        self.assertFalse(val_res["applied_to_physical"])
 
     # 7. Safety Rejection Test
     def test_closed_loop_safety_rejection(self):

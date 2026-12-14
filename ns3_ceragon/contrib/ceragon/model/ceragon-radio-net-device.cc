@@ -289,7 +289,9 @@ CeragonRadioNetDevice::CeragonRadioNetDevice()
       m_mtu(1500),
       m_linkUp(false),
       m_txState(READY),
+      m_family("unknown"),
       m_spec(nullptr),
+      m_tdd(false),
       m_useMcs(false),
       m_adaptive(true),
       m_antennaGainDbi(35.0),
@@ -424,10 +426,27 @@ CeragonRadioNetDevice::SetProductModel(std::string model)
 {
     m_model = model;
     m_spec = CeragonPortfolio::Resolve(model);
+    m_family = m_spec ? m_spec->family : "unknown";
+    m_tdd = m_spec && m_spec->IsTdd();
     if (m_spec)
     {
         m_useMcs = (m_spec->flavor == CeragonApiFlavor::SIKLU_TG);
     }
+}
+
+void
+CeragonRadioNetDevice::SetGenericModel(const std::string& name)
+{
+    m_model = name;
+    m_family = "radio-model";
+    m_spec = nullptr;
+    m_tdd = false;
+}
+
+void
+CeragonRadioNetDevice::SetTdd(bool tdd)
+{
+    m_tdd = tdd;
 }
 
 std::string
@@ -986,7 +1005,7 @@ CeragonRadioNetDevice::GetStatusJson() const
     os << std::fixed << std::setprecision(3);
     os << "{\"node\":" << (m_node ? m_node->GetId() : 0) << ",\"ifindex\":" << m_ifIndex
        << ",\"model\":\"" << GetProductModel() << "\""
-       << ",\"family\":\"" << (m_spec ? m_spec->family : "unknown") << "\""
+       << ",\"family\":\"" << m_family << "\""
        << ",\"api_flavor\":\"" << (m_spec ? m_spec->FlavorString() : "") << "\""
        << ",\"link_up\":" << (m_linkUp ? "true" : "false")
        << ",\"capacity_mbps\":" << m_aggregateBps / 1e6
@@ -1058,7 +1077,6 @@ CeragonRadioNetDevice::UpdateLinkState()
     const bool unitAvailable = m_unitHealthy[m_activeUnit] && now >= m_switchoverEnd;
     const bool diversity = (m_protection == CeragonProtectionMode::SPACE_DIVERSITY) &&
                            m_unitHealthy[0] && m_unitHealthy[1];
-    const bool tdd = m_spec && m_spec->IsTdd();
 
     double total = 0.0;
     for (uint32_t i = 0; i < m_carriers.size(); ++i)
@@ -1125,7 +1143,7 @@ CeragonRadioNetDevice::UpdateLinkState()
             c.up = true;
             c.rateBps =
                 CeragonAcm::CarrierRateBps(c.acm.GetTable()[idx], c.bandwidthMhz, m_useMcs);
-            if (tdd)
+            if (m_tdd)
             {
                 c.rateBps *= m_tddShare;
             }

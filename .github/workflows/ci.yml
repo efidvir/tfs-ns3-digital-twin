@@ -36,6 +36,11 @@ jobs:
       - run: >
           helm template twin deploy/helm/transport-twin --set twin.ns3Mode=replay,teraflow.credentialsSecret=tfs
           --set-json 'twin.sitePlan={"design_rain_mmh":60,"links":{"radio-1|radio-2":{"distance_m":250}}}' > /dev/null
+      - name: A partner's equipment file in the chart
+        run: |
+          helm template twin deploy/helm/transport-twin --set twin.packetBudget=500000 \
+            --set-json "twin.equipment=$(cat data/equipment/TEMPLATE.json)" > chart.yaml
+          grep -q TWIN_EQUIPMENT_DIR chart.yaml && grep -q my-microwave chart.yaml
 
   # The image with NS-3.45 built in, started and asked which engine it runs
   image:
@@ -58,8 +63,17 @@ jobs:
           curl -fs localhost:9100/api/v1/dti/ceragon/engine | tee engine.json
           python3 -c "import json; e = json.load(open('engine.json')); assert e['mode'] == 'local', e"
           docker exec twin /opt/ns3/build/scratch/ns3.45-ceragon-twin --PrintHelp > /dev/null
+      # An invented operator network in a small TeraFlowSDN beside the image: routers of one vendor on fibre, radios of
+      # two, optical, PON, coax. Real NS-3 runs, and the numbers have to make physical sense.
+      - name: Evaluate changes to a mixed network
+        run: |
+          python3 tests/fake_tfs.py --host 0.0.0.0 --port 8088 &
+          docker run -d --name mixed --add-host host.docker.internal:host-gateway -p 9101:9100 \
+            -e TERAFLOW_URL=http://host.docker.internal:8088 -e TWIN_PACKET_BUDGET=500000 transport-twin:ci
+          for i in $(seq 1 30); do curl -fs -X POST localhost:9101/api/v1/dti/sync -d '{}' > /dev/null && break; sleep 2; done
+          python3 tests/smoke_evaluate.py --url http://localhost:9101
       - if: failure()
-        run: docker logs twin || true
+        run: docker logs twin || true; docker logs mixed || true
 
   # Published only from a version tag (v*) or a manual run with "publish" ticked
   publish:
