@@ -47,6 +47,7 @@ class TestCeragonNs3FunctionalTwin(unittest.TestCase):
             "examples/ceragon-protection-switchover.cc",
             "examples/ceragon-twin-from-file.cc",
             "examples/topologies/metro-ring.twin",
+            "examples/topologies/mixed-network.twin",
         ]
         for rel in expected:
             self.assertTrue((CONTRIB_DIR / rel).is_file(), f"Missing: {rel}")

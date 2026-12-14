@@ -1,5 +1,9 @@
 # TFS-NS3 Telecom Network Digital Twin: System Architecture
 
+> This page is the first design. The twin of today only reads TeraFlowSDN: it streams no telemetry and commits no
+> change, and its what-if on your network is `POST /api/v1/twin/evaluate`. [README.md](../README.md) says what runs,
+> [EVALUATION_INTERFACE.md](EVALUATION_INTERFACE.md) and [EQUIPMENT.md](EQUIPMENT.md) how.
+
 ## 1. Executive Architectural Overview
 
 The TFS-NS3 Telecom Network Digital Twin (NDT) provides a real-time, bi-directional cyber-physical bridge between physical telecommunications networks (specifically ETSI TeraFlowSDN and Ceragon microwave/millimeter-wave transceivers) and discrete-event simulation platforms (NS-3), cognitive AI agents, and northbound intent orchestrators.

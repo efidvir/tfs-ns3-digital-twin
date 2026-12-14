@@ -5,9 +5,10 @@ Digital twin as MCP tools
     python src/twin_mcp.py --transport streamable-http --port 8766
 
 Offers the twin to agents as tools: synchronise from TeraFlowSDN (TFS API or
-RFC 8345), read its state, list the simulators, and run what-if scenarios.
-Every scenario answer carries ``"insight": "simulated"`` and the basis it
-rests on (sync time, topology source, engine): a prediction, not a measurement.
+RFC 8345), read its state, list the simulators, evaluate changes to the network
+on NS-3, and run the older what-if scenarios. No tool changes the network.
+Every answer carries ``"insight": "simulated"`` and the basis it rests on (sync
+time, topology source, engine): a prediction, not a measurement.
 
 With TWIN_URL set, the tools use that twin's HTTP API, so the MCP tools and the
 HTTP API share one twin; without it they run a twin in this process.
@@ -50,10 +51,39 @@ def _remote() -> Optional[str]:
     return url or None
 
 
-def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    resp = requests.request(method, f"{_remote()}{path}", json=body, timeout=float(os.getenv("TWIN_HTTP_TIMEOUT", "60")))
+def _call(method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: str = "60") -> Dict[str, Any]:
+    resp = requests.request(method, f"{_remote()}{path}", json=body, timeout=float(os.getenv("TWIN_HTTP_TIMEOUT", timeout)))
+    if resp.status_code == 400:         # the twin says which field is wrong, which an agent can correct
+        return resp.json()
     resp.raise_for_status()
     return resp.json()
+
+
+def evaluate_change(candidates: List[Dict[str, Any]], objectives: Optional[List[Dict[str, Any]]] = None,
+                    conditions: Optional[Dict[str, Any]] = None, request_id: Optional[str] = None) -> Dict[str, Any]:
+    """What would a change to the network do? Simulates every candidate on NS-3 from the network TeraFlowSDN holds now, and
+    ranks them. Nothing is applied. A candidate is {"id": "...", "changes": [...]}; without changes it is the network as it is.
+    Changes: {"op": "add-service", "service", "src", "dst", "rate_mbps", "path"?, "dscp"?}, {"op": "remove-service", "service"},
+    {"op": "resize-service", "service", "rate_mbps", "dscp"?}, {"op": "move-service", "service", "path": [devices from end to end]},
+    {"op": "set-link", "link", "rate_mbps"? "rate_back_mbps"? "min_modulation"? "state"?: "up" or "down"}, {"op": "fail-link", "link"},
+    {"op": "fail-node", "node"}. A link is its name or "a|b". Objectives: {"service", "metric": throughput_mbps, mean_delay_ms,
+    p99_delay_ms or loss_pct, "op": "ge" or "le", "value"}. Conditions: {"rain_mmh": 0 to 300}; without it the design rain."""
+    request: Dict[str, Any] = {"candidates": candidates}
+    for name, value in (("objectives", objectives), ("conditions", conditions), ("request_id", request_id)):
+        if value is not None:
+            request[name] = value
+    if _remote():
+        return _call("POST", "/api/v1/twin/evaluate", request, timeout="600")       # an NS-3 run per candidate
+    from ceragon_ns3_twin_runner import CeragonNs3TwinRunner
+    from netmodel.changes import RequestError
+    from netmodel.evaluate import evaluate
+    twin = _Twin.get()
+    if not twin.topology_shadow:
+        twin.sync_from_physical()
+    try:
+        return evaluate(twin, CeragonNs3TwinRunner(), request)
+    except RequestError as exc:
+        return {"error": exc.message, "field": exc.field}
 
 
 def list_simulators() -> Dict[str, Any]:
@@ -116,6 +146,7 @@ def run_what_if(perturbations: List[Dict[str, Any]], engine: str = "hybrid-ns3-a
 
 
 TOOLS = (
+    (evaluate_change, True),
     (list_simulators, True),
     (sync_twin, False),
     (get_twin_state, True),

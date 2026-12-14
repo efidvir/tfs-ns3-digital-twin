@@ -29,6 +29,10 @@ plus family fallbacks for unlisted variants (``IP-50XYZ``, ``EH-9010FX``,
 ``MH-N368`` ...), resolved with the same vendor-string normalisation and
 longest-prefix rules as the TFS adapter.
 
+Equipment that is not in the portfolio is simulated as well: a radio of any
+vendor from its parameters (``radio-model``), and routers, fibre, copper or
+passive optical networks as nodes and wires.
+
 Model Description
 *****************
 
@@ -153,6 +157,14 @@ Scope and Limitations
 * MultiHaul TG point-to-multipoint sectors are modelled as one hop per
   DN-CN pair; TDD air-time sharing between sectors is a fixed ``TddShare``.
 * PTP is a time-error budget model, not a packet-level 1588 implementation.
+* A wire has one delay for both directions and a plain FIFO or ns-3's default
+  queue; it has no traffic classes.
+* A flow without a ``route`` follows ns-3's global routing, with its limits. It is
+  addressed to the first link of its destination, and lost while that link is
+  down. When every path is lost it can bounce between two nodes until its time to
+  live ends, and loads the wire between them, because ns-3 gives a node with a
+  single link a default route. When its first node changes to another link, it is
+  reported as two flows of one name. None of this happens to a pinned flow.
 
 References
 ==========
@@ -204,14 +216,22 @@ Helpers
 Topology file grammar::
 
   node  <name> <model|host|site> <x_m> <y_m>
+  radio-model <name> band=MW|E|V [freq=MHz] [bw=MHz] [carriers=N] [maxmod=..]
+               [minmod=..] [txpower=dBm] [antenna=m] [nf=dB] [latency=us]
+               [capacity=Mbps] [duplex=fdd|tdd]
   link  <a> <b> [model=|modelA=|modelB=..] [freq=MHz] [bw=MHz] [carriers=N]
                [xpic=0|1] [multiband=0|1] [distance=m] [maxmod=..] [minmod=..]
                [protection=none|hsb|sd|ab] [macsec=0|1] [atpc=0|1] [rsl=dBm]
                [sync=none|bc|tc|synce] [hc=0|1] [sleep=0|1] [qos=0|1]
                [strict=N] [fading=dB] [intf=dBm] [antenna=m]
-  wire  <a> <b> [rate=10Gbps] [delay=5us]
+               [queue=100p [queueback=<queue b->a>]] [name=..]
+  wire  <a> <b> [rate=10Gbps] [rateback=<rate b->a>] [delay=5us]
+               [loss=percent] [queue=100p [queueback=<queue b->a>]]
+               [medium=fibre|copper|..] [name=..]
   rain  <start_s> <duration_s> <peak_mm_h>  |  rain base <mm_h>
   flow  <name> <src> <dst> <rate> [dscp=..] [size=..] [start=..] [stop=..]
+               [spacing=even|random]
+  route <flow> <n1> <n2> ... <nk>
   tsn   <a> <b> <cycle_us> <express_window_us> [express_mask=0x80]
   slice <a> <b> <cos> <pir> [dscp=d1,d2] [weight=w]
   event <t_s> <a> <b> <action> [value]
@@ -222,6 +242,23 @@ Event actions: ``fail-unit``, ``restore-unit``, ``switchover``, ``pole-sway``,
 ``adaptive``. When ``SetDynamicRouting(true)`` (default) a radio link going
 down disables the IPv4 interface and global routes are recomputed, so mesh and
 ring topologies reroute around faded links.
+
+The packets of a flow leave evenly spaced, or with ``spacing=random`` at random
+moments (a Poisson process) at the same rate on average, as those of many users
+do. Evenly spaced flows share a full queue by their rhythm and not by their
+rate, so use random moments where a link may be overloaded.
+
+A ``radio-model`` runs through the same link engine, queues and link options as
+a product, without a product's capacity, carrier or feature limits. A name that is
+neither a product nor a ``radio-model`` runs as a plain 23 GHz radio and is listed
+in the report's ``errors``. ``queue`` on a ``link`` is the room of each of its eight
+classes, in packets or bytes (``QueueLimit``, 1000 packets, without it). A ``route``
+pins a flow: the flow gets an address of its own at its destination, and every
+node on the path a host route to it, which stays when the link goes down.
+Links between the same two nodes are numbered, radio links first, then wires,
+each in file order: ``b:2`` is the second link to b, ``b:<word>`` the one with
+``name=<word>``. The module's ``README.md`` describes these statements and what
+they add to the report.
 
 Attributes
 ==========
@@ -283,4 +320,14 @@ The ``ceragon`` test suite (``./test.py -s ceragon``) checks:
 * 802.1Qbv gate states over the cycle and DSCP classification;
 * Green carrier sleep, ATPC power reduction, PTP cTE and holdover drift;
 * the topology-file twin (build, flows, rain, control timeline, report) and
-  O-RAN Split 7.2x bit-rate dimensioning.
+  O-RAN Split 7.2x bit-rate dimensioning;
+* wires: the delay of 80 km of fibre plus serialisation, a rate per direction,
+  1 % loss, and the delay of a full queue;
+* flows with ``spacing=random``: equal loss in a full queue, and the M/D/1 delay
+  of a half full wire;
+* ``queue`` on a radio link, in packets and in bytes, and a product nobody knows;
+* ``p99_delay_ms`` of two flows of which 5 % and half a percent take a slower way;
+* a ``radio-model`` with the parameters of IP-20C, EH-8010FX and MH-T261 has the
+  capacity and modulation of the product through a storm;
+* ``route``: flows on their own paths and over parallel links, a pinned flow while
+  its radio link is down, and wrong routes.

@@ -43,11 +43,14 @@ from deployment_profiles import (
     add_deployment_cli_args,
     load_deployment_config,
 )
+sys.path.append(str(Path(__file__).parent / "src"))
+import radio_control  # noqa: E402
 from simulation_resolution_governor import (
     SimulationResolutionGovernor,
     ResolutionTier,
     TIER_SPECIFICATIONS,
 )
+from tfs_api_client import TfsApiClient
 from tsn_simulation_runner import TSNSimulationRunner
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -57,6 +60,14 @@ logger = logging.getLogger("WebDashboard")
 DASHBOARD_DIR = Path(__file__).parent / "dashboard"
 GLOBAL_CONFIG: Optional[DeploymentConfig] = None
 GLOBAL_GOVERNOR: Optional[SimulationResolutionGovernor] = None
+
+
+def apply_through_tfs(rules: List[Dict[str, Any]]) -> bool:
+    """Whether TeraFlowSDN took all of these. Nothing is sent unless TWIN_ALLOW_CONTROL=1: the twin only reads."""
+    if not radio_control.allowed():
+        return False
+    client = TfsApiClient(rest_url=GLOBAL_CONFIG.tfs_url, timeout=2)
+    return radio_control.all_taken(radio_control.apply_actions(client, GLOBAL_CONFIG.device_uuid, rules))
 
 
 def check_hw(config: DeploymentConfig) -> Dict[str, Any]:
@@ -828,15 +839,7 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                 else:
                     hw_applied = True  # Simulated commit
 
-                if not GLOBAL_CONFIG.use_mock_tfs:
-                    try:
-                        tfs_url = f"{GLOBAL_CONFIG.tfs_url}/tfs-api/device/{GLOBAL_CONFIG.device_uuid}/config"
-                        r_tfs = requests.post(tfs_url, json={"config_rules": proposed_rules}, timeout=1.5)
-                        tfs_applied = (r_tfs.status_code in [200, 201])
-                    except Exception:
-                        tfs_applied = True
-                else:
-                    tfs_applied = True
+                tfs_applied = GLOBAL_CONFIG.use_mock_tfs or apply_through_tfs(proposed_rules)
 
             res = {
                 "status": "SUCCESS",
@@ -960,22 +963,13 @@ class DashboardRequestHandler(SimpleHTTPRequestHandler):
                     "selected_action": "DYNAMIC_QOS_SLICING"
                 }
             elif stage == 5:
-                tfs_applied = False
-                if not GLOBAL_CONFIG.use_mock_tfs:
-                    try:
-                        tfs_url = f"{GLOBAL_CONFIG.tfs_url}/tfs-api/device/{GLOBAL_CONFIG.device_uuid}/config"
-                        r_tfs = requests.post(tfs_url, json={"config_rules": [{"type": "DYNAMIC_QOS_SLICING", "rate_mbps": 2500}]}, timeout=2.0)
-                        tfs_applied = (r_tfs.status_code in [200, 201])
-                    except Exception:
-                        tfs_applied = True
-                else:
-                    tfs_applied = True
-
+                tfs_applied = GLOBAL_CONFIG.use_mock_tfs or apply_through_tfs([{"type": "DYNAMIC_QOS_SLICING", "rate_mbps": 2500}])
                 elapsed = round((time.time() - start) * 1000, 2)
                 res = {
                     "stage": 5,
-                    "status": "COMMITTED",
-                    "summary": f"TFS 2PC Candidate Transaction Committed to Hardware ({GLOBAL_CONFIG.device_name})",
+                    "status": "COMMITTED" if tfs_applied else "NOT_APPLIED",
+                    "summary": (f"TFS 2PC Candidate Transaction Committed to Hardware ({GLOBAL_CONFIG.device_name})" if tfs_applied else
+                                "Not applied: the twin only reads TeraFlowSDN, the domain's orchestrator applies the change"),
                     "elapsed_ms": elapsed,
                     "actuation_applied": tfs_applied
                 }

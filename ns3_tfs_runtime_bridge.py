@@ -11,8 +11,8 @@ Features:
 2. Reactive Control Server:
    - Exposes a lightweight HTTP/JSON control endpoint on port 9099.
    - Listens for simulation events from NS-3 (e.g. queue overflow, SLA breach).
-   - Dynamically mutates Ceragon hardware parameters via TFS configuration rules
-     (Frequency tuning, ATPC power boost, ACM floor hardening, VLAN slicing).
+   - With TWIN_ALLOW_CONTROL=1 only: configures radios via TFS configuration rules
+     (frequency, modulation floor, VLAN slice; radio_control.py). Otherwise it answers 403.
 """
 from __future__ import annotations
 
@@ -22,11 +22,17 @@ import json
 import logging
 import os
 import socketserver
+import sys
 import threading
 import time
 from typing import Any, Dict, Optional
 
-from tfs_api_client import TfsApiClient
+# This file also lies at the repository root; radio_control is in src/ only
+_HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path += [p for p in (_HERE, os.path.join(_HERE, "src")) if os.path.isfile(os.path.join(p, "radio_control.py")) and p not in sys.path]
+
+from radio_control import ControlIsOff, RadioControl  # noqa: E402
+from tfs_api_client import TfsApiClient  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] [NS3-TFS-Bridge]: %(message)s")
 logger = logging.getLogger("Bridge")
@@ -80,6 +86,13 @@ class Ns3ControlRequestHandler(http.server.BaseHTTPRequestHandler):
         dev_uuid = cmd.get("device_uuid", TARGET_DEVICE_UUID)
         logger.info(f"Received NS-3 control command: '{action}' for device '{dev_uuid}'")
 
+        try:
+            self._control(action, dev_uuid, cmd)
+        except ControlIsOff as e:
+            self._send_json(403, {"error": str(e), "action": action})
+
+    def _control(self, action: str, dev_uuid: str, cmd: Dict[str, Any]):
+        control = RadioControl(GLOBAL_CLIENT)
         success = False
         msg = ""
 
@@ -88,14 +101,14 @@ class Ns3ControlRequestHandler(http.server.BaseHTTPRequestHandler):
             channel = int(cmd.get("channel_id", 4))
             tx_pwr = str(cmd.get("tx_power_control", "auto"))
             mcs = int(cmd.get("target_mcs", 8))
-            success = GLOBAL_CLIENT.set_radio_tuning(dev_uuid, freq, channel, tx_pwr, mcs)
+            success = control.set_radio_tuning(dev_uuid, freq, channel, tx_pwr, mcs)
             msg = f"Tuned carrier to {freq} MHz (Channel {channel})"
 
         elif action in ("rain_fade_protect", "harden_acm"):
             min_mcs = int(cmd.get("min_mcs", 2))
             min_mod = str(cmd.get("min_modulation", "QPSK"))
             boost = float(cmd.get("atpc_boost_dbm", 3.0))
-            success = GLOBAL_CLIENT.set_acm_floor(dev_uuid, min_mcs, min_mod, boost)
+            success = control.set_acm_floor(dev_uuid, min_mcs, min_mod, boost)
             msg = f"Hardened ACM floor to {min_mod} (MCS {min_mcs}, ATPC +{boost} dBm)"
 
         elif action == "create_slice":
@@ -103,7 +116,7 @@ class Ns3ControlRequestHandler(http.server.BaseHTTPRequestHandler):
             vlan = int(cmd.get("vlan_id", 200))
             bw = int(cmd.get("bandwidth_mbps", 1000))
             priority = int(cmd.get("priority", 7))
-            success = GLOBAL_CLIENT.set_slice_qos(dev_uuid, s_name, vlan, bw, priority)
+            success = control.set_slice_qos(dev_uuid, s_name, vlan, bw, priority)
             msg = f"Provisioned transport slice '{s_name}' (VLAN {vlan}, {bw} Mbps)"
 
         else:
@@ -154,6 +167,7 @@ def telemetry_polling_loop(client: TfsApiClient, device_uuid: str, interval_sec:
 
 
 def main():
+    global GLOBAL_CLIENT, TARGET_DEVICE_UUID
     parser = argparse.ArgumentParser(description="NS-3 <-> TFS Runtime Bidirectional Bridge")
     parser.add_argument("--tfs-url", default="http://localhost:8088", help="TFS Northbound REST URL (default: http://localhost:8088)")
     parser.add_argument("--device-uuid", default=TARGET_DEVICE_UUID, help="Ceragon device UUID to monitor/control")
@@ -162,8 +176,6 @@ def main():
     parser.add_argument("--ipc-file", default=DEFAULT_IPC_FILE, help="Path to shared JSON IPC file read by NS-3")
     parser.add_argument("--descriptor-file", help="Path to offline TFS descriptor fallback JSON")
     args = parser.parse_args()
-
-    global GLOBAL_CLIENT, TARGET_DEVICE_UUID
     TARGET_DEVICE_UUID = args.device_uuid
 
     # Default fallback path if not specified

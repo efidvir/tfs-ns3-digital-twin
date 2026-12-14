@@ -20,6 +20,12 @@ spec:
       volumes:
         - name: config
           configMap: {name: {{ include "transport-twin.name" . }}-config}
+        {{- if .Values.twin.equipment }}
+        - name: equipment
+          configMap:
+            name: {{ include "transport-twin.name" . }}-config
+            items: [{key: equipment.json, path: equipment.json}]
+        {{- end }}
       containers:
         - name: twin-api
           image: {{ include "transport-twin.image" . | quote }}
@@ -32,6 +38,9 @@ spec:
           ports: [{name: http, containerPort: {{ .Values.twin.port }}}]
           volumeMounts:
             - {name: config, mountPath: /etc/twin, readOnly: true}
+            {{- if .Values.twin.equipment }}
+            - {name: equipment, mountPath: /etc/twin-equipment, readOnly: true}
+            {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
             periodSeconds: 10

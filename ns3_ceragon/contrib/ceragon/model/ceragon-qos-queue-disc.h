@@ -13,6 +13,7 @@
 #include "ns3/event-id.h"
 #include "ns3/nstime.h"
 #include "ns3/queue-disc.h"
+#include "ns3/queue-size.h"
 
 #include <array>
 #include <vector>
@@ -46,6 +47,8 @@ class CeragonQosQueueDisc : public QueueDisc
     uint8_t GetDscpQueue(uint8_t dscp) const;
     /// DRR weight of a CoS queue
     void SetQueueWeight(uint8_t queue, uint32_t weight);
+    /// What each CoS queue holds, in packets or bytes, instead of QueueLimit; before the simulation starts
+    void SetQueueSize(QueueSize size);
     /**
      * Peak-rate shaper on a CoS queue (slice bandwidth).
      * @param queue the CoS queue
@@ -114,6 +117,7 @@ class CeragonQosQueueDisc : public QueueDisc
     uint32_t m_strictQueues;
     uint32_t m_quantum;
     uint32_t m_queueLimit;
+    QueueSize m_queueSize; //!< of each CoS queue; 0 = m_queueLimit packets
     uint32_t m_drrPos;
     bool m_drrFresh;
     bool m_guardBand;

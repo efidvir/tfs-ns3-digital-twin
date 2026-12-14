@@ -1,14 +1,11 @@
 """
 TFS API Client
 ==============
-Universal Northbound API Client for ETSI TeraFlowSDN (TFS).
-Enables external applications, network simulators (such as NS-3), and orchestrators
-to transparently discover, monitor, and control Ceragon wireless transport devices.
+Reads ETSI TeraFlowSDN (TFS) over its northbound REST interfaces: topology, devices, links, services
+and the paths of services. It only reads; radio_control.py has the functions that configure radios.
 
-Supports:
-1. REST API Mode: Language-agnostic HTTP REST NBI (default port 8088).
-2. gRPC Mode: High-performance ContextClient / DeviceClient.
-3. Offline / Descriptors Mode: Local JSON fallback when TFS controller is offline.
+1. REST: TeraFlowSDN's own API and its RFC 8345 interface (default port 8088).
+2. Offline descriptors: a JSON file stands in when TeraFlowSDN does not answer, only when asked to.
 """
 from __future__ import annotations
 
@@ -36,7 +33,7 @@ def _is_radio_port(name: Any) -> bool:
 
 
 class TfsApiClient:
-    """Universal Northbound Client for ETSI TeraFlowSDN."""
+    """Read-only client for ETSI TeraFlowSDN's northbound interfaces."""
 
     def __init__(
         self,
@@ -64,7 +61,7 @@ class TfsApiClient:
             self._session.headers["Authorization"] = f"Bearer {self.token}"
 
         self._cached_descriptors: Optional[Dict[str, Any]] = None
-        # Where the last topology came from: "tfs-api" or "descriptors" (offline file)
+        # Where the last topology came from: "tfs-api", "rfc8345" or "descriptors" (offline file)
         self.last_topology_origin: Optional[str] = None
         # Offline descriptors are opt-in: only a file the caller names. When TeraFlowSDN does not
         # answer, their devices stand in for the network, so say so loudly.
@@ -163,7 +160,21 @@ class TfsApiClient:
         auth = (os.getenv("TFS_USERNAME", "admin"), os.getenv("TFS_PASSWORD", "admin"))
         resp = self._session.get(url, auth=auth, timeout=self.timeout)
         resp.raise_for_status()
-        return resp.json()
+        doc = resp.json()
+        self.last_topology_origin = "rfc8345"       # it answers (again): the offline descriptors stand in no longer
+        return doc
+
+    def get_optical_links(self, context_name: str = "admin", topology_name: str = "admin") -> List[Dict[str, Any]]:
+        """
+        The optical links, whose devices go by name as in RFC 8345: that document does not carry them.
+        TeraFlowSDN lists them apart from its other links, in topology_details.
+        """
+        url = f"{self.rest_url}/tfs-api/context/{context_name}/topology_details/{topology_name}"
+        resp = self._session.get(url, timeout=self.timeout)
+        resp.raise_for_status()
+        devices, links = self._parse_topology_json(resp.json())
+        return [{**link, "src_uuid": devices[link["src_index"]]["name"], "dst_uuid": devices[link["dst_index"]]["name"]}
+                for link in links if "optical" in link]
 
     def get_topology_model(self, context_name: str = "admin", topology_name: str = "admin") -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         """
@@ -198,7 +209,8 @@ class TfsApiClient:
 
     def _parse_topology_json(self, data: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
         raw_devices = data.get("devices", [])
-        raw_links = data.get("links", [])
+        # The fibres between optical devices are in a list of their own, with other attributes
+        raw_links = [*data.get("links", []), *({"optical_details": {}, **link} for link in data.get("optical_links") or [])]
 
         devices = []
         dev_index = {}
@@ -250,7 +262,7 @@ class TfsApiClient:
             devices.append(dev_entry)
 
         links = []
-        seen = set()
+        kept: Dict[Any, Dict[str, Any]] = {}        # the two ends -> the link the twin keeps between them
         for idx, link in enumerate(raw_links):
             ep_ids = link.get("link_endpoint_ids", [])
             if len(ep_ids) != 2:
@@ -271,12 +283,13 @@ class TfsApiClient:
             ep_a = endpoint_names.get((devices[idx_a]["uuid"], ep_a), ep_a)
             ep_b = endpoint_names.get((devices[idx_b]["uuid"], ep_b), ep_b)
 
-            # TeraFlowSDN may hold a link and its reverse as two links; the twin keeps one
-            if "port-0" not in (ep_a, ep_b):
-                key = tuple(sorted([(idx_a, ep_a), (idx_b, ep_b)]))
-                if key in seen:
-                    continue
-                seen.add(key)
+            # TeraFlowSDN may hold a link and its reverse as two links; the twin keeps one, and what the other is called
+            key = tuple(sorted([(idx_a, ep_a), (idx_b, ep_b)])) if "port-0" not in (ep_a, ep_b) else None
+            if key in kept:
+                if kept[key]["src_index"] == idx_b and "reverse" not in kept[key]:
+                    kept[key]["reverse"] = {"uuid": link.get("link_id", {}).get("link_uuid", {}).get("uuid"), "name": link_name,
+                                            "src_endpoint": ep_a, "dst_endpoint": ep_b}
+                continue
 
             # Determine medium and realistic latency: a radio sector at either end. The link's name counts
             # only when neither device lists its sectors: names carry device names, and a cable to
@@ -284,6 +297,8 @@ class TfsApiClient:
             is_wireless = _is_radio_port(ep_a) or _is_radio_port(ep_b)
             if idx_a not in sector_devices and idx_b not in sector_devices:
                 is_wireless = any(w in link_name.lower() for w in ("wireless", "mmwave", "tail", "ceragon"))
+            optical = link.get("optical_details")
+            is_wireless = is_wireless and optical is None
             delay = "0.5ms" if is_wireless else "1.5ms"
 
             links.append({
@@ -300,6 +315,12 @@ class TfsApiClient:
                 "delay": delay,
                 "is_wireless": is_wireless,
             })
+            if key:
+                kept[key] = links[-1]
+            if optical is not None:
+                # Its ports send or receive: the link back leaves from another port, which this one names as its peer
+                links[-1]["optical"] = {"length": float(optical.get("length") or 0.0)}
+                kept[tuple(sorted([(idx_a, optical.get("local_peer_port") or ep_a), (idx_b, optical.get("remote_peer_port") or ep_b)]))] = links[-1]
 
         return devices, links
 
@@ -318,17 +339,38 @@ class TfsApiClient:
 
     def list_services(self, context_name: str = "admin") -> List[Dict[str, Any]]:
         """Services provisioned in a TeraFlowSDN context (TFS-API)."""
-        resp = self._session.get(f"{self.rest_url}/tfs-api/context/{context_name}/services", timeout=self.timeout)
+        return self._records(f"/tfs-api/context/{context_name}/services", "services")
+
+    def list_devices(self) -> List[Dict[str, Any]]:
+        """Every device with its type, drivers, inventory and rules (TFS-API)."""
+        return self._records("/tfs-api/devices", "devices")
+
+    def list_links(self) -> List[Dict[str, Any]]:
+        """Every link with its type and attributes (TFS-API)."""
+        return self._records("/tfs-api/links", "links")
+
+    def list_connections(self, service_uuid: str, context_name: str = "admin") -> List[Dict[str, Any]]:
+        """The paths TeraFlowSDN holds for a service (TFS-API)."""
+        found = self._records(f"/tfs-api/context/{context_name}/service/{service_uuid}/connections", "connections")
+        # an offline file lists the connections of every service
+        return [c for c in found if c.get("service_id", {}).get("service_uuid", {}).get("uuid") == service_uuid]
+
+    def _records(self, path: str, key: str) -> List[Dict[str, Any]]:
+        """
+        TeraFlowSDN's records of one kind. When the last topology came from the offline descriptors,
+        so do these: an answer is about one network.
+        """
+        if self.last_topology_origin == "descriptors":
+            return list((self._cached_descriptors or {}).get(key, []))
+        resp = self._session.get(f"{self.rest_url}{path}", timeout=self.timeout)
         resp.raise_for_status()
         body = resp.json()
-        return body.get("services", []) if isinstance(body, dict) else list(body or [])
+        return body.get(key, []) if isinstance(body, dict) else list(body or [])
 
     def get_device_telemetry(self, device_uuid: str) -> Dict[str, Any]:
         """
-        Interrogates live operational telemetry from a Ceragon or simulated device.
-        Returns:
-            Dictionary containing active_mcs, frequency_ghz, rx_rssi_dbm, snr_db,
-            modem_temperature_c, tx_power_dbm, operational_status, etc.
+        The operating parameters TeraFlowSDN holds of a radio: active_mcs, frequency_ghz, rx_rssi_dbm, snr_db,
+        modem_temperature_c, tx_power_dbm, operational_status and so on. Empty when it holds none.
         """
         url = f"{self.rest_url}/tfs-api/device/{device_uuid}"
         try:
@@ -349,113 +391,4 @@ class TfsApiClient:
         except Exception as e:
             logger.debug(f"REST get_device_telemetry error: {e}")
 
-        # Default telemetry fallback (e.g. for offline testing / simulation)
-        return {
-            "device_uuid": device_uuid,
-            "device_name": "Ceragon-MH-T261-ctu-96",
-            "operational_status": 2,
-            "frequency_ghz": 64.8,
-            "channel_id": 4,
-            "active_mcs": 8,
-            "rx_rssi_dbm": -58.4,
-            "snr_db": 24.1,
-            "modem_temperature_c": 61,
-            "rf_temperature_c": 58,
-            "tx_power_control": "auto",
-            "tx_power_dbm": 12.0,
-            "throughput_mbps": 1000.0,
-        }
-
-    # =========================================================================
-    # 4. Controlling Ceragon Devices via TFS Configuration Rules
-    # =========================================================================
-
-    def set_radio_tuning(
-        self,
-        device_uuid: str,
-        frequency_mhz: float = 64800.0,
-        channel_id: int = 4,
-        tx_power_control: str = "auto",
-        target_mcs: int = 8,
-    ) -> bool:
-        """
-        Dispatches radio carrier tuning configuration to a Ceragon device via TFS.
-        Triggers Candidate Datastore Staging & Atomic 2PC Commit on the hardware.
-        """
-        payload = {
-            "frequency_mhz": float(frequency_mhz),
-            "channel_id": int(channel_id),
-            "tx_power_control": str(tx_power_control),
-            "target_mcs": int(target_mcs),
-        }
-        return self._push_config_rule(device_uuid, "/radio/tuning", payload)
-
-    def set_acm_floor(
-        self,
-        device_uuid: str,
-        min_mcs: int = 2,
-        min_modulation: str = "QPSK",
-        atpc_boost_dbm: float = 3.0,
-        sector_id: str = "rf-sector-1",
-    ) -> bool:
-        """
-        Hardens the Adaptive Coding and Modulation floor to protect against rain fade.
-        """
-        payload = {
-            "sector_id": str(sector_id),
-            "min_modulation": str(min_modulation),
-            "min_mcs": int(min_mcs),
-            "atpc_boost_dbm": float(atpc_boost_dbm),
-        }
-        return self._push_config_rule(device_uuid, "/modulation/acm_floor", payload)
-
-    def set_slice_qos(
-        self,
-        device_uuid: str,
-        slice_name: str,
-        vlan_id: int = 200,
-        bandwidth_mbps: int = 1000,
-        priority: int = 7,
-        member_interfaces: Optional[List[str]] = None,
-    ) -> bool:
-        """
-        Provisions a dynamic IEEE 802.1Q transport slice with token-bucket rate limiting.
-        """
-        payload = {
-            "slice_name": str(slice_name),
-            "vlan_id": int(vlan_id),
-            "bandwidth_mbps": int(bandwidth_mbps),
-            "priority": int(priority),
-            "member_interfaces": member_interfaces or ["eth1", "rf-sector-1"],
-        }
-        return self._push_config_rule(device_uuid, f"/slice/{slice_name}", payload)
-
-    def _push_config_rule(self, device_uuid: str, resource_key: str, resource_value: Dict[str, Any]) -> bool:
-        """Helper to dispatch a SetConfig rule to TFS Northbound REST API."""
-        url = f"{self.rest_url}/tfs-api/device/{device_uuid}"
-        val_str = json.dumps(resource_value)
-        body = {
-            "device_id": {"device_uuid": {"uuid": device_uuid}},
-            "device_config": {
-                "config_rules": [
-                    {
-                        "action": "CONFIGACTION_SET",
-                        "custom": {
-                            "resource_key": resource_key,
-                            "resource_value": val_str,
-                        },
-                    }
-                ]
-            },
-        }
-        try:
-            logger.info(f"Dispatching TFS config rule {resource_key} to device {device_uuid}...")
-            resp = self._session.put(url, json=body, timeout=self.timeout)
-            if resp.status_code in (200, 204):
-                logger.info(f"Successfully applied {resource_key} to {device_uuid} (HTTP {resp.status_code})")
-                return True
-            logger.warning(f"TFS responded with HTTP {resp.status_code}: {resp.text[:150]}")
-            return False
-        except Exception as e:
-            logger.error(f"Failed dispatching config rule to TFS at {url}: {e}")
-            return False
+        return {}

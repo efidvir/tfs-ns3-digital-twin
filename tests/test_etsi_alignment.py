@@ -171,7 +171,7 @@ class TestTwinMcp(unittest.TestCase):
         server = twin_mcp.build_server()
         listed = server.list_tools()
         listed = asyncio.run(listed) if inspect.isawaitable(listed) else listed
-        self.assertEqual({t.name for t in listed}, {"list_simulators", "sync_twin", "get_twin_state", "run_what_if"})
+        self.assertEqual({t.name for t in listed}, {"evaluate_change", "list_simulators", "sync_twin", "get_twin_state", "run_what_if"})
 
     def test_run_what_if_tool(self):
         import twin_mcp

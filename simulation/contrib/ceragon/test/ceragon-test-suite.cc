@@ -19,6 +19,9 @@
 #include "ns3/network-module.h"
 #include "ns3/test.h"
 
+#include <algorithm>
+#include <set>
+
 using namespace ns3;
 
 namespace
@@ -50,6 +53,42 @@ Ptr<CeragonRadioNetDevice>
 Dev(const NetDeviceContainer& d, uint32_t i)
 {
     return DynamicCast<CeragonRadioNetDevice>(d.Get(i));
+}
+
+/// Build and run a scenario; its report
+std::string
+RunScenario(CeragonTwinHelper& twin, const std::string& scenario, double seconds)
+{
+    NS_ABORT_MSG_UNLESS(twin.LoadTopologyString(scenario), twin.GetErrors().front());
+    twin.EnableTelemetry(MilliSeconds(10), "");
+    twin.Build();
+    twin.Run(Seconds(seconds));
+    const std::string report = twin.GetReportJson();
+    Simulator::Destroy();
+    return report;
+}
+
+/// What was wrong first, or nothing. A test case goes on after an assertion that fails
+std::string
+FirstError(const CeragonTwinHelper& twin)
+{
+    return twin.GetErrors().empty() ? "" : twin.GetErrors().front();
+}
+
+/// A number of the report: the first @p key after @p object, such as "link":"a->b"
+double
+Value(const std::string& report, const std::string& object, const std::string& key)
+{
+    const std::string name = "\"" + key + "\":";
+    const auto at = report.find(object);
+    NS_ABORT_MSG_IF(at == std::string::npos, object << " is not in the report");
+    return std::stod(report.substr(report.find(name, at) + name.size()));
+}
+
+bool
+Has(const std::string& report, const std::string& text)
+{
+    return report.find(text) != std::string::npos;
 }
 
 } // namespace
@@ -92,6 +131,10 @@ class CeragonPortfolioTestCase : public TestCase
             const auto* s = CeragonPortfolio::Resolve(raw);
             NS_TEST_ASSERT_MSG_NE(s, nullptr, raw);
             NS_TEST_ASSERT_MSG_EQ(s->model, expected, raw);
+        }
+        for (const auto& family : CeragonPortfolio::GetFamilyFallbacks())
+        {
+            NS_TEST_ASSERT_MSG_EQ(CeragonPortfolio::Resolve(family.model), &family, family.model);
         }
         NS_TEST_ASSERT_MSG_EQ(CeragonPortfolio::Resolve("IP-50ZZZ9")->isFamilyFallback, true, "");
         NS_TEST_ASSERT_MSG_EQ(CeragonPortfolio::Resolve("MH-N999")->family, "MultiHaul TG", "");
@@ -561,6 +604,437 @@ event 1.2 core hub tx-power 10
 };
 
 // ---------------------------------------------------------------------------
+class CeragonWireTestCase : public TestCase
+{
+  public:
+    CeragonWireTestCase()
+        : TestCase("Wires: fibre delay, a rate per direction, loss, queue and their report")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        CeragonTwinHelper twin;
+        const std::string r = RunScenario(twin, R"(
+node a host 0 0
+node b host 80000 0
+node c host 0 10
+node d host 100 10
+node e host 0 20
+node f host 100 20
+node g host 0 30
+node h host 100 30
+wire a b rate=1Gbps delay=392us medium=fibre
+wire c d rate=1000Mbps rateback=100Mbps medium=copper
+wire e f rate=1Gbps loss=1
+wire g h rate=100Mbps delay=1ms queue=200p queueback=50p
+flow fibre a b 100Mbps start=0.1 stop=0.5
+flow down  c d 1500Mbps start=0.1 stop=0.5
+flow up    d c 300Mbps start=0.1 stop=0.5
+flow lossy e f 900Mbps start=0.1 stop=0.5
+flow full  g h 150Mbps start=0.1 stop=0.5
+flow less  h g 150Mbps start=0.1 stop=0.5
+)",
+                                          0.6);
+        NS_TEST_ASSERT_MSG_EQ(twin.GetErrors().empty(), true, "no errors");
+
+        // 1400 bytes of data are 1430 on the line (UDP, IPv4, PPP)
+        const double fibre = 80 * 4.9e-3 + 1430 * 8 / 1e9 * 1e3;
+        for (const char* key : {"mean_delay_ms", "p99_delay_ms", "max_delay_ms"})
+        {
+            NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, "\"name\":\"fibre\"", key),
+                                      fibre,
+                                      1e-4,
+                                      "80 km of fibre plus serialisation: " << key);
+        }
+        NS_TEST_ASSERT_MSG_EQ(Has(r, "\"link\":\"a->b\",\"medium\":\"fibre\""), true, "medium");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, "\"link\":\"a->b\"", "carried_mbps"),
+                                  100.0 * 1430 / 1400,
+                                  0.5,
+                                  "carried load, headers included");
+
+        const std::string there = "\"link\":\"c->d\"";
+        const std::string back = "\"link\":\"d->c\"";
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, there, "rate_mbps"), 1000.0, 1e-6, "rate");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, there, "carried_mbps"), 1000.0, 2.0, "limited by rate");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, back, "rate_mbps"), 100.0, 1e-6, "rateback");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, back, "carried_mbps"), 100.0, 0.5, "and by rateback");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, back, "utilisation_pct"), 100.0, 0.5, "full");
+
+        const std::string lossy = "\"name\":\"lossy\"";
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, lossy, "loss_pct"), 1.0, 0.25, "1 % of 32000 packets");
+        NS_TEST_ASSERT_MSG_EQ(Value(r, "\"link\":\"e->f\"", "lost"),
+                              Value(r, lossy, "tx_packets") - Value(r, lossy, "rx_packets"),
+                              "lost on the line");
+        NS_TEST_ASSERT_MSG_EQ(Value(r, "\"link\":\"e->f\"", "drops"), 0, "not in the queue");
+
+        // A packet that gets the last place waits for 200 others, then is sent itself
+        const std::string full = "\"name\":\"full\"";
+        const double packet = 1430 * 8 / 100e6 * 1e3;
+        const double waiting = 1.0 + 201 * packet;
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, full, "max_delay_ms"), waiting, packet, "full queue");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, full, "p99_delay_ms"), waiting, packet, "full queue");
+        NS_TEST_ASSERT_MSG_EQ(Value(r, "\"link\":\"g->h\"", "drops"),
+                              Value(r, full, "tx_packets") - Value(r, full, "rx_packets"),
+                              "what the queue had no room for");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, "\"name\":\"less\"", "max_delay_ms"),
+                                  1.0 + 51 * packet,
+                                  packet,
+                                  "the smaller queue of the way back");
+        CeragonTwinHelper wrong;
+        NS_TEST_ASSERT_MSG_EQ(wrong.LoadTopologyString("wire a b queueback=50p\n"), false, "alone");
+        NS_TEST_ASSERT_MSG_EQ(FirstError(wrong), "line 1: queueback= needs queue=", "why");
+    }
+};
+
+// ---------------------------------------------------------------------------
+class CeragonSpacingTestCase : public TestCase
+{
+  public:
+    CeragonSpacingTestCase()
+        : TestCase("flow: packets at random moments meet the same queue, whatever their flow")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // a to b: 120 Mbps and their headers on 100, so that every flow loses the same share.
+        // c to d: half full, where a packet waits half as long on average as one is sent (M/D/1).
+        CeragonTwinHelper twin;
+        const std::string r = RunScenario(twin,
+                                          R"(
+node a host 0 0
+node b host 1000 0
+node c host 0 500
+node d host 1000 500
+wire a b rate=100Mbps delay=100us queue=100p
+wire c d rate=100Mbps delay=100us queue=100p
+flow large a b 108Mbps start=0.1 stop=2.1 spacing=random
+flow small a b 12Mbps  start=0.1 stop=2.1 spacing=random
+flow half  c d 48.951Mbps start=0.1 stop=2.1 spacing=random
+)",
+                                          2.3);
+        const double lost = 100.0 * (1.0 - 100.0 / (120.0 * 1430 / 1400));
+        const std::string large = "\"name\":\"large\"";
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, large, "tx_packets"), 108e6 * 2 / 11200, 500, "its rate");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, large, "loss_pct"), lost, 2.0, "18.4 % of the large");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, "\"name\":\"small\"", "loss_pct"), lost, 4.0, "and small");
+        const double packet = 1430 * 8 / 100e6 * 1e3;
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(r, "\"name\":\"half\"", "mean_delay_ms"),
+                                  0.1 + packet + 0.5 * packet,
+                                  0.1 * packet,
+                                  "the line, its own sending time, and half of one in the queue");
+        NS_TEST_ASSERT_MSG_EQ(Value(r, "\"name\":\"half\"", "loss_pct"), 0, "and no loss");
+
+        CeragonTwinHelper wrong;
+        NS_TEST_ASSERT_MSG_EQ(wrong.LoadTopologyString("flow f a b 1Mbps spacing=odd\n"),
+                              false,
+                              "another word is refused");
+        NS_TEST_ASSERT_MSG_EQ(FirstError(wrong),
+                              "line 1: flow f: spacing must be even or random, not odd",
+                              "with its line");
+    }
+};
+
+// ---------------------------------------------------------------------------
+class CeragonRadioQueueTestCase : public TestCase
+{
+  public:
+    CeragonRadioQueueTestCase()
+        : TestCase("link: queue= is the room in front of the air, and an unknown product is said")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // 150 Mbps on radios that carry 100: a packet waits for a full queue of its class
+        CeragonTwinHelper twin;
+        const std::string r = RunScenario(twin, R"(
+radio-model r band=MW capacity=100 latency=0
+node a host 0 0
+node b host 1000 0
+node c host 0 500
+node d host 1000 500
+link a b model=r fading=0 queue=50p queueback=100kB
+link c d model=r fading=0
+flow packets a b 150Mbps start=0.1 stop=0.5
+flow bytes   b a 150Mbps start=0.1 stop=0.5
+flow large   c d 150Mbps start=0.1 stop=0.5
+)",
+                                          0.8);
+        NS_TEST_ASSERT_MSG_EQ(twin.GetErrors().empty(), true, "no errors");
+        // 1428 bytes and the radio's own header; four more wait in the device, and one is sent
+        const double packet = 1440 * 8 / 100e6 * 1e3;
+        auto longest = [&r](const std::string& flow) {
+            return Value(r, "\"name\":\"" + flow + "\"", "max_delay_ms");
+        };
+        NS_TEST_ASSERT_MSG_EQ_TOL(longest("packets"), 55 * packet, 2 * packet, "50 packets");
+        NS_TEST_ASSERT_MSG_EQ_TOL(longest("bytes"), 75 * packet, 2 * packet, "100 kB are 70");
+        NS_TEST_ASSERT_MSG_GT(longest("large"), 150 * packet, "1000 packets when nothing is said");
+
+        for (const std::string options : {"queue=many", "queueback=50p", "queue=50p qos=0"})
+        {
+            CeragonTwinHelper wrong;
+            NS_TEST_ASSERT_MSG_EQ(wrong.LoadTopologyString("link a b " + options + "\n"),
+                                  false,
+                                  options);
+            NS_TEST_ASSERT_MSG_EQ(FirstError(wrong).find("line 1: "), 0, options);
+        }
+
+        // Such a scenario ran before and still does, and now it says what it is
+        CeragonTwinHelper unknown;
+        const std::string hop = "node a host 0 0\nnode b host 500 0\nlink a b model=TG-T265\n";
+        const std::string u = RunScenario(unknown, hop, 0.1);
+        NS_TEST_ASSERT_MSG_EQ(unknown.GetErrors().size(), 1, "said once, for both ends");
+        NS_TEST_ASSERT_MSG_EQ(FirstError(unknown),
+                              "line 3: link a b: no product and no radio-model is called "
+                              "'TG-T265', simulated as a plain 23 GHz radio",
+                              "which link, and what it was taken for");
+        NS_TEST_ASSERT_MSG_GT(Value(u, "\"link\":\"a->b\"", "max_capacity_mbps"), 100, "it runs");
+    }
+};
+
+// ---------------------------------------------------------------------------
+class CeragonPercentileTestCase : public TestCase
+{
+  public:
+    CeragonPercentileTestCase()
+        : TestCase("p99_delay_ms: the delay 99 % of the packets do not exceed")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // A radio link fails at 1 s, and what comes after takes a way that is 5 ms longer: 5 % of
+        // the packets of one flow, half a percent of the other's. (The flows go to an address on
+        // the last wire, so that they reach b over either way.)
+        CeragonTwinHelper twin;
+        const std::string r = RunScenario(twin, R"(
+node a host 0 0
+node n host 100 0
+node b host 2100 0
+node m host 100 100
+node o host 2100 100
+wire o b rate=1Gbps delay=10us
+wire m o rate=1Gbps delay=10us
+wire n m rate=1Gbps delay=5ms
+wire a n rate=1Gbps delay=100us
+link n b model=IP-20C
+flow many a b 50Mbps start=0.1 stop=1.07
+flow few  a b 50Mbps start=0.1 stop=1.0245
+event 1.0 n b fail-unit 0
+)",
+                                          1.2);
+        NS_TEST_ASSERT_MSG_EQ(twin.GetErrors().empty(), true, "no errors");
+        auto p99 = [&r](const std::string& flow) {
+            return Value(r, "\"name\":\"" + flow + "\"", "p99_delay_ms");
+        };
+        NS_TEST_ASSERT_MSG_EQ_TOL(p99("many"), 5.15, 0.05, "more than 1 % were slow");
+        NS_TEST_ASSERT_MSG_LT(p99("few"), 0.3, "less than 1 % were slow");
+        NS_TEST_ASSERT_MSG_GT(Value(r, "\"name\":\"few\"", "max_delay_ms"), 5.0, "some were");
+    }
+};
+
+// ---------------------------------------------------------------------------
+class CeragonRadioModelTestCase : public TestCase
+{
+  public:
+    CeragonRadioModelTestCase()
+        : TestCase("radio-model: the physics of the portfolio radios, no limit of a product")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // One product per ACM table, duplex and band, and the same radio by its parameters
+        // (the antenna of the last one has the 25 dBi of the product's array)
+        CeragonTwinHelper twin;
+        twin.LoadTopologyString(R"(
+radio-model mw band=MW freq=23000 bw=112 carriers=2 maxmod=4096QAM minmod=QPSK txpower=24 antenna=0.3 nf=6 latency=40 capacity=2000
+radio-model e  band=E freq=73500 bw=2000 carriers=1 maxmod=64QAM minmod=BPSK txpower=17 antenna=0.3 nf=8 latency=15 capacity=10000
+radio-model v  band=V freq=60480 bw=2160 carriers=1 maxmod=MCS12 minmod=MCS1 txpower=15 antenna=0.0378336 nf=9 latency=150 capacity=1000 duplex=tdd
+node a1 host 0 0
+node b1 host 5000 0
+node a2 host 0 0
+node b2 host 2000 0
+node a3 host 0 0
+node b3 host 250 0
+link a1 b1 model=IP-20C    fading=0
+link a1 b1 model=mw        fading=0 xpic=1
+link a2 b2 model=EH-8010FX fading=0
+link a2 b2 model=e         fading=0
+link a3 b3 model=MH-T261   fading=0
+link a3 b3 model=v         fading=0
+rain 0.1 1.0 100
+)");
+        twin.Build();
+        uint32_t differences = 0;
+        std::set<std::string> seen;
+        for (int i = 0; i < 120; ++i)
+        {
+            Simulator::Schedule(MilliSeconds(5 + 10 * i), [&]() {
+                for (const std::string n : {"1", "2", "3"})
+                {
+                    auto product = twin.GetDevice("a" + n, "b" + n);
+                    auto generic = twin.GetDevice("a" + n, "b" + n + ":2");
+                    differences +=
+                        product->GetAggregateCapacityBps() != generic->GetAggregateCapacityBps() ||
+                        product->GetNCarriers() != generic->GetNCarriers() ||
+                        product->GetRadioLatency() != generic->GetRadioLatency();
+                    for (uint32_t c = 0; c < product->GetNCarriers(); ++c)
+                    {
+                        differences +=
+                            product->GetCarrierModulation(c) != generic->GetCarrierModulation(c);
+                        seen.insert(n + product->GetCarrierModulation(c));
+                    }
+                }
+            });
+        }
+        twin.Run(Seconds(1.25));
+        NS_TEST_ASSERT_MSG_EQ(twin.GetErrors().empty(), true, "no errors");
+        Simulator::Destroy();
+        NS_TEST_ASSERT_MSG_EQ(differences, 0, "same capacity and modulation through the storm");
+        NS_TEST_ASSERT_MSG_GT(seen.size(), 15, "the storm moved the modulation");
+
+        // The name of a product means the product, unless a radio-model line defines it
+        const std::string hop = "node a site 0 0\nnode b site 1000 0\n"
+                                "link a b model=IP-20C carriers=4 distance=1000\n"
+                                "link a b model=IP-20C maxmod=64QAM carriers=1\n";
+        CeragonTwinHelper ours;
+        RunScenario(ours, hop, 0.1);
+        auto product = ours.GetDevice("a", "b");
+        NS_TEST_ASSERT_MSG_EQ(product->GetNCarriers(), 2, "an IP-20C has two carriers");
+        NS_TEST_ASSERT_MSG_EQ_TOL(product->GetAggregateCapacityBps() / 1e9, 2.0, 1e-6, "2 Gbps");
+        const std::string line = "radio-model IP-20C band=MW bw=112 maxmod=4096QAM antenna=0.9\n";
+        CeragonTwinHelper other;
+        const std::string r = RunScenario(other, line + hop, 0.1);
+        auto generic = other.GetDevice("a", "b");
+        NS_TEST_ASSERT_MSG_EQ(generic->GetSpec(), nullptr, "not our product");
+        NS_TEST_ASSERT_MSG_EQ(generic->GetNCarriers(), 4, "the link line says four");
+        NS_TEST_ASSERT_MSG_GT(generic->GetAggregateCapacityBps() / 1e9, 4.0, "no 2 Gbps limit");
+        NS_TEST_ASSERT_MSG_EQ(other.GetDevice("a", "b:2")->GetCarrierModulation(0),
+                              "64QAM",
+                              "an option of the link line wins over the radio-model line");
+        NS_TEST_ASSERT_MSG_EQ(Has(r,
+                                  "\"assumed\":[\"capacity\",\"carriers\",\"duplex\",\"freq\","
+                                  "\"latency\",\"minmod\",\"nf\",\"txpower\"]"),
+                              true,
+                              "the report says what the line left out");
+
+        CeragonTwinHelper wrong;
+        NS_TEST_ASSERT_MSG_EQ(wrong.LoadTopologyString("radio-model x band=MW\n"
+                                                       "radio-model y band=MW freq=18GHz\n"),
+                              false,
+                              "a unit in a number is refused");
+        NS_TEST_ASSERT_MSG_EQ(FirstError(wrong).find("line 2: "), 0, "with its line");
+    }
+};
+
+// ---------------------------------------------------------------------------
+class CeragonRouteTestCase : public TestCase
+{
+  public:
+    CeragonRouteTestCase()
+        : TestCase("route: pinned paths, parallel links, failures and wrong routes")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        const std::string topo = R"(
+node a host 0 0
+node n host 1000 0
+node s host 500 -500
+node t host 900 -500
+node b host 2000 0
+wire a n rate=1Gbps delay=100us
+wire n b rate=1Gbps delay=100us
+wire b n rate=1Gbps delay=700us name=old
+wire a s rate=1Gbps delay=100us
+wire s t rate=1Gbps delay=100us
+wire t b rate=1Gbps delay=100us
+flow north a b 100Mbps start=0.1 stop=0.5
+flow south a b 110Mbps start=0.1 stop=0.5
+flow slow  a b 120Mbps start=0.1 stop=0.5
+flow free  a b 130Mbps start=0.1 stop=0.5
+flow lost  a b 140Mbps start=0.1 stop=0.5
+route north a n b
+route south a s t b
+route slow  a n b:old
+route lost  a n t b
+route nobody a n b
+)";
+        CeragonTwinHelper twin;
+        const std::string r = RunScenario(twin, topo, 0.6);
+        auto mean = [&r](const std::string& flow) {
+            return Value(r, "\"name\":\"" + flow + "\"", "mean_delay_ms");
+        };
+        auto carried = [&r](const std::string& link) {
+            return Value(r, "\"link\":\"" + link + "\"", "carried_mbps") * 1400 / 1430;
+        };
+        NS_TEST_ASSERT_MSG_EQ_TOL(mean("north"), 0.2, 0.06, "two hops of 100 us");
+        NS_TEST_ASSERT_MSG_EQ_TOL(mean("south"), 0.3, 0.06, "three hops of 100 us");
+        NS_TEST_ASSERT_MSG_EQ_TOL(mean("slow"), 0.8, 0.06, "the second link from n to b");
+        NS_TEST_ASSERT_MSG_EQ(Has(r, "\"path\":[\"a\",\"n\",\"b\"]"), true, "path of north");
+        NS_TEST_ASSERT_MSG_EQ(Has(r, "\"path\":[\"a\",\"s\",\"t\",\"b\"]"), true, "of south");
+        NS_TEST_ASSERT_MSG_EQ(Has(r, "\"path\":[\"a\",\"n\",\"b:2\"]"), true, "of slow");
+        NS_TEST_ASSERT_MSG_EQ_TOL(carried("a->n"), 100 + 120 + 130, 1.0, "north, slow and free");
+        NS_TEST_ASSERT_MSG_EQ_TOL(carried("n->b"), 100 + 130, 1.0, "north and free");
+        NS_TEST_ASSERT_MSG_EQ_TOL(carried("n->b:2"), 120, 1.0, "slow alone");
+        NS_TEST_ASSERT_MSG_EQ_TOL(carried("s->t"), 110, 1.0, "south alone");
+        NS_TEST_ASSERT_MSG_EQ(carried("b->n:2"), 0, "nothing comes back");
+
+        // A route with a step that has no link: said with its line, and the flow does not run
+        const std::string before = topo.substr(0, topo.find("route lost"));
+        const auto line = std::count(before.begin(), before.end(), '\n') + 1;
+        const auto errors = twin.GetErrors();
+        NS_TEST_ASSERT_MSG_EQ(errors.size(), 2, "two wrong routes");
+        NS_TEST_ASSERT_MSG_EQ(errors[0],
+                              "line " + std::to_string(line) + ": route lost: no link from n to t",
+                              "the step without a link");
+        NS_TEST_ASSERT_MSG_EQ(errors[1],
+                              "line " + std::to_string(line + 1) + ": route: no flow nobody",
+                              "a route for no flow");
+        NS_TEST_ASSERT_MSG_EQ(Has(r, "\"name\":\"lost\""), false, "not simulated on another path");
+
+        // A radio beside a fibre: the radio is "b", the fibre "b:2", whatever their order.
+        // The radio fails for a while: the flow pinned to it does not move to the fibre.
+        CeragonTwinHelper ring;
+        const std::string f = RunScenario(ring, R"(
+node a host 0 0
+node b host 2000 0
+node c host 2010 0
+wire b c
+wire a b rate=1Gbps delay=500us
+link a b model=IP-20C
+flow pinned a c 50Mbps start=0.1 stop=0.9
+flow fibre  a c 50Mbps start=0.1 stop=0.9
+route pinned a b c
+route fibre a b:2 c
+event 0.3 a b fail-unit 0
+event 0.5 a b restore-unit 0
+)",
+                                          1.0);
+        const std::string pinned = "\"name\":\"pinned\"";
+        NS_TEST_ASSERT_MSG_EQ(ring.GetErrors().empty(), true, "no errors");
+        NS_TEST_ASSERT_MSG_EQ_TOL(Value(f, pinned, "loss_pct"), 25.0, 1.0, "0.2 of 0.8 s");
+        NS_TEST_ASSERT_MSG_EQ(Has(f,
+                                  "\"path_changes\":[{\"t\":0.3200,\"path\":[]},{\"t\":0.5200,"
+                                  "\"path\":[\"a\",\"b\",\"c\"]}]"),
+                              true,
+                              "no way while the radio is down, then the same one again");
+        NS_TEST_ASSERT_MSG_EQ(Value(f, "\"name\":\"fibre\"", "loss_pct"), 0, "not touched");
+        NS_TEST_ASSERT_MSG_EQ(Value(f, "\"link\":\"a->b:2\"", "rate_mbps"), 1000, "the fibre");
+    }
+};
+
+// ---------------------------------------------------------------------------
 class CeragonTestSuite : public TestSuite
 {
   public:
@@ -578,6 +1052,12 @@ class CeragonTestSuite : public TestSuite
         AddTestCase(new CeragonTsnGateTestCase, Duration::QUICK);
         AddTestCase(new CeragonEnergySyncTestCase, Duration::QUICK);
         AddTestCase(new CeragonTwinHelperTestCase, Duration::QUICK);
+        AddTestCase(new CeragonWireTestCase, Duration::QUICK);
+        AddTestCase(new CeragonSpacingTestCase, Duration::QUICK);
+        AddTestCase(new CeragonRadioQueueTestCase, Duration::QUICK);
+        AddTestCase(new CeragonPercentileTestCase, Duration::QUICK);
+        AddTestCase(new CeragonRadioModelTestCase, Duration::QUICK);
+        AddTestCase(new CeragonRouteTestCase, Duration::QUICK);
     }
 };
 

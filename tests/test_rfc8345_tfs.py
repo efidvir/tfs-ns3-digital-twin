@@ -247,7 +247,7 @@ class TestTwinSyncFromTfs(unittest.TestCase):
         self.assertEqual((res["topology_source"], res["nodes_count"], res["links_count"]), ("rfc8345", 4, 3))
         self.assertIn("/tfs-api/device/mw-a", nbi.paths)          # telemetry asked by TFS device name
         self.assertFalse([p for p in nbi.paths if "urn:" in p])
-        self.assertFalse([p for p in nbi.paths if "/topology" in p])   # no fallback to the TFS API
+        self.assertEqual([p for p in nbi.paths if "/topology" in p], [DETAILS_PATH])   # for the optical links; no fallback to the TFS API
 
     def test_empty_controller_never_brings_in_the_descriptors(self):
         with _StubNbi({NETWORKS_PATH: (200, EMPTY_TFS)}) as nbi:
@@ -306,6 +306,7 @@ class TestTwinSyncFromTfs(unittest.TestCase):
         with _StubNbi({}, default=(503, {"error": "unavailable"})) as nbi:
             res = self._twin(_client(nbi.url, descriptors=self.descriptors)).sync_from_physical()
         self.assertEqual((res["topology_source"], res["nodes_count"]), ("descriptors", 1))
+        self.assertFalse([p for p in nbi.paths if "/device/" in p])          # a silent controller costs no timeout per device
 
 
 class TestTfsApiReader(unittest.TestCase):

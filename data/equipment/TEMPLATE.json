@@ -1,0 +1,28 @@
+{"_comment": [
+  "Copy this file into a folder of your own, under another name, fill in what you know and delete the rest.",
+  "Then start the twin with TWIN_EQUIPMENT_DIR=<that folder>. Your profiles win over the generic ones.",
+  "Keep your figures on your side: they do not have to be published anywhere. docs/EQUIPMENT.md describes every field.",
+  "Check the result with GET /api/v1/twin/equipment: it says which profile every device and link got."],
+ "profiles": [
+
+  {"id": "my-routers",
+   "_comment": "A router, switch, firewall, OLT, ONT or optical device. 'vendor' and 'model' are patterns on what TeraFlowSDN's inventory reports.",
+   "kind": "router",
+   "applies_to": {"vendor": "my vendor", "model": "model 9000|model 9100"},
+   "simulation": {"forwarding_us": 20, "buffer_ms": 50},
+   "basis": "where the figures come from: a data sheet, a measurement, an estimate"},
+
+  {"id": "my-microwave",
+   "_comment": "A radio of any vendor. Only the band is needed. capacity_mbps is the limit of the equipment, 0 or left out means what the carriers give; without channel_mhz and carriers the radio gets those that carry it. Modulations are BPSK to 4096QAM, or MCS1 to MCS12 for 802.11ad radios.",
+   "kind": "radio",
+   "applies_to": {"vendor": "my vendor", "model": "radio 100"},
+   "radio": {"band": "MW", "frequency_mhz": 18000, "channel_mhz": 56, "carriers": 2, "max_modulation": "2048QAM", "min_modulation": "QPSK",
+             "tx_power_dbm": 20, "antenna_m": 0.6, "noise_figure_db": 6, "latency_us": 50, "capacity_mbps": 800, "duplex": "fdd"},
+   "basis": "where the figures come from"},
+
+  {"id": "my-pon",
+   "_comment": "A medium instead of a device. rate_mbps is towards the ends, rate_up_mbps towards the network; both are shared by everyone on the medium.",
+   "medium": "pon",
+   "simulation": {"us_per_km": 4.9, "length_m": 5000, "loss_pct": 0, "rate_mbps": 9953, "rate_up_mbps": 9953, "grant_delay_us": 300},
+   "basis": "where the figures come from"}
+]}

@@ -108,6 +108,10 @@ class CeragonRadioNetDevice : public NetDevice
     void SetProductModel(std::string model);
     std::string GetProductModel() const;
     const CeragonProductSpec* GetSpec() const;
+    /// A radio that is not in the portfolio: it has a name, and no limit of any product
+    void SetGenericModel(const std::string& name);
+    /// Both directions share the air time (a product sets this itself)
+    void SetTdd(bool tdd);
 
     // ---- carriers / radio tuning (domain: radio, acm, multiband, xpic) --
     /**
@@ -283,7 +287,9 @@ class CeragonRadioNetDevice : public NetDevice
 
     // Product & radio
     std::string m_model;
+    std::string m_family;
     const CeragonProductSpec* m_spec;
+    bool m_tdd;
     std::vector<CeragonCarrier> m_carriers;
     bool m_useMcs;
     bool m_adaptive;

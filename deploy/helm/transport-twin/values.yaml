@@ -13,7 +13,9 @@ twin:
   topologySource: rfc8345        # rfc8345 | tfs-api
   port: 9100
   ns3Mode: local                 # local: NS-3 in the image runs every pre-flight | replay: recorded runs
-  sitePlan: {}                   # site_plan.json: {design_rain_mmh, hop_distance_m, links: {"a|b": {distance_m}}}
+  sitePlan: {}                   # site_plan.json: {design_rain_mmh, hop_distance_m, links: {"a|b": {distance_m}}}; docs/EQUIPMENT.md has all of it
+  equipment: {}                  # an equipment file of your own, {"profiles": [...]}: how your vendors' devices are simulated
+  packetBudget: ""               # packets times links per NS-3 run (default 2000000); fewer answer faster
 
 mcp:
   enabled: true
